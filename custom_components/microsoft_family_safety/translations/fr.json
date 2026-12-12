@@ -37,11 +37,11 @@
       },
       "check_mobile_proxy": {
         "title": "Connexion Microsoft",
-        "description": "Connectez-vous avec le compte Microsoft qui gère la famille, et répondez **Oui** quand Microsoft demande « Rester connecté ? ». Laissez la fenêtre d'authentification ouverte : une fois la connexion visible terminée, Home Assistant passe sur un écran d'attente pendant que la session Family et le jeton mobile sont établis."
+        "description": "Connectez-vous avec le compte Microsoft qui gère la famille, et répondez **Oui** quand Microsoft demande « Rester connecté ? ». Laissez la fenêtre d'authentification ouverte : une fois la connexion visible terminée, Home Assistant passe sur un écran d'attente pendant que la session Family et le jeton mobile sont établis.\n\nUne clé d'accès (passkey) ne peut pas être utilisée ici, car la connexion passe par l'adresse de Home Assistant et non par celle de Microsoft : si Microsoft en propose une, choisissez **Autres façons de se connecter** et utilisez votre mot de passe ou un code."
       },
       "check_proxy": {
         "title": "Session web Microsoft Family",
-        "description": "**Connectez-vous dans la fenêtre qui vient de s'ouvrir**, avec le compte Microsoft qui gère la famille, et répondez **Oui** à « Rester connecté ? ».\n\nRevenez ensuite ici et **patientez** : cette fenêtre continue toute seule, ce qui peut prendre jusqu'à une minute environ après la connexion. Ne cliquez pas à nouveau sur *Ouvrir le site*, sauf si la fenêtre Microsoft ne s'est jamais ouverte ou a été fermée avant la connexion."
+        "description": "**Connectez-vous dans la fenêtre qui vient de s'ouvrir**, avec le compte Microsoft qui gère la famille, et répondez **Oui** à « Rester connecté ? ».\n\nRevenez ensuite ici et **patientez** : cette fenêtre continue toute seule, ce qui peut prendre jusqu'à une minute environ après la connexion. Ne cliquez pas à nouveau sur *Ouvrir le site*, sauf si la fenêtre Microsoft ne s'est jamais ouverte ou a été fermée avant la connexion.\n\nUne clé d'accès (passkey) ne peut pas être utilisée ici, car la connexion passe par l'adresse de Home Assistant et non par celle de Microsoft : si Microsoft en propose une, choisissez **Autres façons de se connecter** et utilisez votre mot de passe ou un code."
       },
       "auth_success": {
         "title": "Connexion Microsoft Family Safety terminée",
@@ -92,7 +92,7 @@
           "xbox_link": "Les limites Xbox, le verrouillage Xbox et le temps de jeu Xbox passent alors par le service de l'application Xbox Family Settings, avec leur propre connexion, sans la session web. Uniquement si Xbox est coché. La liaison se fait en général automatiquement après une connexion ; cochez ceci si le capteur Connexion indique xbox_family: not_linked."
         }
       },
-      "xbox_link": {
+      "xbox_link_manual": {
         "title": "Lier Xbox Family Settings",
         "description": "1. Ouvrez [cette connexion Microsoft]({url}) et connectez-vous avec le compte parent que vous utilisez dans l'application Xbox Family Settings.\n2. Vous arrivez sur une page blanche dont l'adresse commence par `{redirect_prefix}`. Copiez l'adresse complète et collez-la ci-dessous dans les minutes qui suivent.",
         "data": {
@@ -102,6 +102,9 @@
     },
     "error": {
       "xbox_link_failed": "Microsoft n'a pas accepté cette adresse. Reconnectez-vous avec le nouveau lien et collez l'adresse tout de suite."
+    },
+    "progress": {
+      "xbox_link": "Ouvrez [cette connexion Microsoft]({url}) et connectez-vous avec le compte parent que vous utilisez dans l'application Xbox Family Settings. Une fois la connexion acceptée par Microsoft, la fenêtre affiche « Sign-in received » et peut être fermée ; cette étape se poursuit alors d'elle-même, sans rien à copier. Si la connexion n'aboutit pas dans les 10 minutes, vous pourrez coller l'adresse à la place. Une clé d'accès (passkey) ne peut pas être utilisée ici, car la connexion passe par l'adresse de Home Assistant et non par celle de Microsoft : si Microsoft en propose une, choisissez **Autres façons de se connecter** et utilisez votre mot de passe ou un code."
     }
   },
   "services": {
@@ -111,7 +114,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "app_id": {
           "name": "ID de l'application",
@@ -125,7 +132,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "app_id": {
           "name": "ID de l'application",
@@ -139,7 +150,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "platform": {
           "name": "Plateforme",
@@ -157,11 +172,63 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "platform": {
           "name": "Plateforme",
           "description": "La plateforme à déverrouiller (Windows, Xbox ou Mobile)."
+        }
+      }
+    },
+    "add_time_bonus": {
+      "name": "Ajouter du temps",
+      "description": "Donne du temps supplémentaire à un enfant sur la Xbox ou sur Windows, pour quelques minutes ou jusqu'à une heure donnée. Xbox : via le service Xbox Family Settings, qui nécessite la connexion Xbox Family Settings liée. Windows : via l'API mobile Family Safety. Refusé tant que la plateforme est verrouillée, sauf si « Remplacer le verrouillage » est activé. Échoue si Microsoft ne confirme pas le temps supplémentaire, ou si la plateforme reste verrouillée. Peut répondre avec added, until et replaced_lock.",
+      "fields": {
+        "account_id": {
+          "name": "ID du compte",
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
+        },
+        "platform": {
+          "name": "Plateforme",
+          "description": "Xbox (par défaut) ou Windows."
+        },
+        "minutes": {
+          "name": "Minutes",
+          "description": "Temps supplémentaire à partir de maintenant, de 1 à 1440 minutes. Indiquez ceci ou « Jusqu'à »."
+        },
+        "until": {
+          "name": "Jusqu'à",
+          "description": "Fin du temps supplémentaire, au lieu des minutes (24 heures au plus à partir de maintenant)."
+        },
+        "replace_lock": {
+          "name": "Remplacer le verrouillage",
+          "description": "Microsoft ne garde qu'une dérogation par plateforme, donc le temps supplémentaire remplace un verrouillage. Désactivé (par défaut) : refusé tant que la plateforme est verrouillée, par cette intégration ou par un parent. Activé : le verrouillage est remplacé par le temps supplémentaire."
+        }
+      }
+    },
+    "cancel_time_bonus": {
+      "name": "Annuler le temps supplémentaire",
+      "description": "Annule le temps supplémentaire en cours sur la Xbox ou sur Windows d'un enfant. Seul le temps supplémentaire est annulé : échoue tant que la plateforme est verrouillée (un verrouillage n'est jamais levé), et ne fait rien quand aucun temps supplémentaire n'est en cours. Peut répondre avec cancelled et reason ou lock_in_force.",
+      "fields": {
+        "account_id": {
+          "name": "ID du compte",
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
+        },
+        "platform": {
+          "name": "Plateforme",
+          "description": "Xbox (par défaut) ou Windows."
         }
       }
     },
@@ -191,11 +258,15 @@
     },
     "set_screentime_limit": {
       "name": "Définir la limite de temps d'écran",
-      "description": "Définit l'allocation quotidienne de temps d'écran pour un jour de la semaine.",
+      "description": "Définit l'allocation quotidienne de temps d'écran pour un jour de la semaine, pour Windows ou pour la Xbox.",
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "day_of_week": {
           "name": "Jour de la semaine",
@@ -208,16 +279,24 @@
         "minutes": {
           "name": "Minutes",
           "description": "Minutes de temps d'écran supplémentaires."
+        },
+        "platform": {
+          "name": "Plateforme",
+          "description": "Windows (par défaut) ou Xbox. Xbox écrit la limite appliquée par la console, via le service Xbox Family Settings : la Xbox doit faire partie des plateformes surveillées et la connexion Xbox Family Settings doit être liée."
         }
       }
     },
     "set_screentime_intervals": {
       "name": "Définir les plages de temps d'écran",
-      "description": "Définit la plage horaire autorisée pour le temps d'écran un jour donné.",
+      "description": "Définit la plage horaire autorisée pour le temps d'écran un jour donné, pour Windows ou pour la Xbox (les heures autorisées sur Xbox).",
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "day_of_week": {
           "name": "Jour de la semaine",
@@ -238,6 +317,10 @@
         "end_minute": {
           "name": "Minute de fin",
           "description": "Minute de fin (0 ou 30)."
+        },
+        "platform": {
+          "name": "Plateforme",
+          "description": "Windows (par défaut) ou Xbox. Xbox définit les heures autorisées appliquées par la console, via le service Xbox Family Settings, et conserve la limite du jour : la Xbox doit faire partie des plateformes surveillées et la connexion Xbox Family Settings doit être liée."
         }
       }
     },
@@ -247,7 +330,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "app_id": {
           "name": "ID de l'application",
@@ -285,7 +372,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "app_id": {
           "name": "ID de l'application",
@@ -307,11 +398,15 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "website": {
           "name": "Site web",
-          "description": "Le domaine à bloquer."
+          "description": "Le domaine à bloquer, ou une liste de domaines. Chaque site est essayé ; si l'un échoue, l'appel échoue en indiquant les sites traités et ceux en échec. Avec une réponse demandée, il indique les sites traités."
         }
       }
     },
@@ -321,11 +416,15 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "website": {
           "name": "Site web",
-          "description": "Le domaine à retirer."
+          "description": "Le domaine à retirer, ou une liste de domaines. Chaque site est essayé ; si l'un échoue, l'appel échoue en indiquant les sites traités et ceux en échec. Avec une réponse demandée, il indique les sites traités."
         }
       }
     },
@@ -335,7 +434,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "enabled": {
           "name": "Activé",
@@ -349,7 +452,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "age": {
           "name": "Limite d'âge",
@@ -363,7 +470,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "require_approval": {
           "name": "Approbation requise",
@@ -377,7 +488,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant à verrouiller."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         }
       }
     },
@@ -387,7 +502,11 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant à déverrouiller."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         }
       }
     },
@@ -401,11 +520,65 @@
       "fields": {
         "account_id": {
           "name": "ID du compte",
-          "description": "L'identifiant utilisateur du compte enfant."
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
         },
         "website": {
           "name": "Site web",
-          "description": "Le domaine à autoriser."
+          "description": "Le domaine à autoriser, ou une liste de domaines. Chaque site est essayé ; si l'un échoue, l'appel échoue en indiquant les sites traités et ceux en échec. Avec une réponse demandée, il indique les sites traités."
+        }
+      }
+    },
+    "get_sites": {
+      "name": "Obtenir les sites",
+      "description": "Renvoie les sites web bloqués et autorisés de l'enfant tels que Microsoft les enregistre (URL absolues), et si le filtre web est activé. À appeler avec une variable de réponse.",
+      "fields": {
+        "account_id": {
+          "name": "ID du compte",
+          "description": "L'identifiant utilisateur du compte enfant. Indiquez-le ou une entité de l'enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
+        }
+      }
+    },
+    "pause_app": {
+      "name": "Mettre une application en pause",
+      "description": "Bloque pour l'instant des applications Windows ou Xbox d'un enfant. La règle de chaque application (sa limite de temps quotidienne, ou aucune) est lue chez Microsoft et enregistrée avant sa première pause, puis conservée pendant le blocage ; resume_app la rétablit. Les applications déjà bloquées, ou dont la règle est illisible, ne sont pas mises en pause. Une nouvelle pause garde l'état enregistré la première fois, même après un redémarrage ; une application dont un parent a modifié la limite entre-temps est laissée telle quelle. Répond avec les applications mises en pause, modifiées par un parent, ignorées et en échec ; échoue si toutes les applications ont échoué.",
+      "fields": {
+        "account_id": {
+          "name": "ID du compte",
+          "description": "L'identifiant utilisateur du compte enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
+        },
+        "apps": {
+          "name": "Applications",
+          "description": "Identifiants des applications tels que le capteur Applications les liste (x:... pour Xbox, appx:... ou win32:... pour Windows)."
+        }
+      }
+    },
+    "resume_app": {
+      "name": "Reprendre une application",
+      "description": "Débloque les applications bloquées par pause_app en rétablissant la limite de temps que chacune avait avant (ou aucune), puis oublie leur état enregistré. Sans applications, toutes les applications en pause de l'enfant. Une application débloquée ou modifiée entre-temps par quelqu'un d'autre est laissée telle quelle. Répond avec les applications reprises, libérées, modifiées par un parent, ignorées et en échec ; échoue si toutes les applications ont échoué.",
+      "fields": {
+        "account_id": {
+          "name": "ID du compte",
+          "description": "L'identifiant utilisateur du compte enfant."
+        },
+        "entity_id": {
+          "name": "Entité de l'enfant",
+          "description": "N'importe quelle entité Microsoft Family Safety de l'enfant (ou de l'un de ses appareils), à la place de l'identifiant du compte."
+        },
+        "apps": {
+          "name": "Applications",
+          "description": "Identifiants des applications à reprendre ; laisser vide pour toutes les applications en pause de l'enfant."
         }
       }
     }

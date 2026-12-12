@@ -5,6 +5,9 @@ from typing import Final
 DOMAIN: Final = "microsoft_family_safety"
 INTEGRATION_NAME: Final = "Microsoft Family Safety"
 
+#: How long a temporary sign-in proxy stays open (main sign-in and Xbox link).
+AUTH_PROXY_LIFETIME_SECONDS: Final = 600
+
 # Configuration
 CONF_TOKEN: Final = "token"
 CONF_REDIRECT_URL: Final = "redirect_url"
@@ -118,6 +121,11 @@ SERVICE_SET_ACQUISITION_POLICY: Final = "set_acquisition_policy"
 SERVICE_LOCK_ACCOUNT: Final = "lock_account"
 SERVICE_UNLOCK_ACCOUNT: Final = "unlock_account"
 SERVICE_REQUEST_REAUTH: Final = "request_reauth"
+SERVICE_GET_SITES: Final = "get_sites"
+SERVICE_PAUSE_APP: Final = "pause_app"
+SERVICE_RESUME_APP: Final = "resume_app"
+SERVICE_ADD_TIME_BONUS: Final = "add_time_bonus"
+SERVICE_CANCEL_TIME_BONUS: Final = "cancel_time_bonus"
 
 ALL_SERVICES: Final = [
     SERVICE_BLOCK_APP,
@@ -139,7 +147,12 @@ ALL_SERVICES: Final = [
     SERVICE_LOCK_ACCOUNT,
     SERVICE_UNLOCK_ACCOUNT,
     SERVICE_REQUEST_REAUTH,
+    SERVICE_GET_SITES,
+    SERVICE_PAUSE_APP,
+    SERVICE_RESUME_APP,
+    SERVICE_ADD_TIME_BONUS,
+    SERVICE_CANCEL_TIME_BONUS,
 ]
 
 # Platforms
-PLATFORMS: Final = ["sensor", "switch", "button", "number", "time"]
+PLATFORMS: Final = ["sensor", "binary_sensor", "switch", "button", "number", "time"]

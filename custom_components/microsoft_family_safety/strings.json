@@ -37,11 +37,11 @@
       },
       "check_mobile_proxy": {
         "title": "Microsoft sign-in",
-        "description": "Sign in with the Microsoft account that manages the family, and answer **Yes** when Microsoft asks \"Stay signed in?\". Keep the opened authentication window open: after the visible sign-in completes, Home Assistant switches to a waiting screen while the Family session and the mobile token are established."
+        "description": "Sign in with the Microsoft account that manages the family, and answer **Yes** when Microsoft asks \"Stay signed in?\". Keep the opened authentication window open: after the visible sign-in completes, Home Assistant switches to a waiting screen while the Family session and the mobile token are established.\n\nA passkey can't be used here, because the sign-in runs through Home Assistant's address rather than Microsoft's: if Microsoft offers one, choose **Sign in another way** and use your password or a code."
       },
       "check_proxy": {
         "title": "Microsoft Family web session",
-        "description": "**Sign in in the window that just opened**, with the Microsoft account that manages the family, and answer **Yes** to \"Stay signed in?\".\n\nThen come back here and **wait**: this dialog continues on its own, which can take up to about a minute after the sign-in. Do not press *Open website* again unless the Microsoft window never opened or was closed before you signed in."
+        "description": "**Sign in in the window that just opened**, with the Microsoft account that manages the family, and answer **Yes** to \"Stay signed in?\".\n\nThen come back here and **wait**: this dialog continues on its own, which can take up to about a minute after the sign-in. Do not press *Open website* again unless the Microsoft window never opened or was closed before you signed in.\n\nA passkey can't be used here, because the sign-in runs through Home Assistant's address rather than Microsoft's: if Microsoft offers one, choose **Sign in another way** and use your password or a code."
       },
       "auth_success": {
         "title": "Microsoft Family Safety sign-in completed",
@@ -92,7 +92,7 @@
           "xbox_link": "Xbox limits, the Xbox lock and Xbox play time then come from the Xbox Family Settings app's service, on their own sign-in, without the web session. Only with Xbox ticked. Usually linked automatically after a sign-in; tick this if the Connection sensor shows xbox_family: not_linked."
         }
       },
-      "xbox_link": {
+      "xbox_link_manual": {
         "title": "Link Xbox Family Settings",
         "description": "1. Open [this Microsoft sign-in]({url}) and sign in with the parent account you use in the Xbox Family Settings app.\n2. You end up on a blank page whose address starts with `{redirect_prefix}`. Copy that whole address and paste it below within a few minutes.",
         "data": {
@@ -102,6 +102,9 @@
     },
     "error": {
       "xbox_link_failed": "Microsoft did not accept that address. Sign in again with the new link and paste the address straight away."
+    },
+    "progress": {
+      "xbox_link": "Open [this Microsoft sign-in]({url}) and sign in with the parent account you use in the Xbox Family Settings app. Once Microsoft has accepted the sign-in, the window shows \"Sign-in received\" and can be closed; this step then continues on its own, with nothing to copy. If the sign-in does not finish within 10 minutes, you can paste the address instead. A passkey can't be used here, because the sign-in runs through Home Assistant's address rather than Microsoft's: if Microsoft offers one, choose **Sign in another way** and use your password or a code."
     }
   },
   "services": {
@@ -111,7 +114,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "app_id": {
           "name": "Application ID",
@@ -125,7 +132,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "app_id": {
           "name": "Application ID",
@@ -139,7 +150,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "platform": {
           "name": "Platform",
@@ -157,11 +172,63 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "platform": {
           "name": "Platform",
           "description": "The platform to unlock (Windows, Xbox, or Mobile)."
+        }
+      }
+    },
+    "add_time_bonus": {
+      "name": "Add Extra Time",
+      "description": "Give a child extra time on the Xbox or on Windows, for some minutes or until a time. Xbox: through the Xbox Family Settings service, which needs the Xbox Family Settings sign-in linked. Windows: through the Family Safety mobile API. Refused while the platform is locked, unless Replace lock is on. Fails when Microsoft does not confirm the extra time, or when the platform stays locked. Can answer with added, until and replaced_lock.",
+      "fields": {
+        "account_id": {
+          "name": "Account ID",
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
+        },
+        "platform": {
+          "name": "Platform",
+          "description": "Xbox (the default) or Windows."
+        },
+        "minutes": {
+          "name": "Minutes",
+          "description": "Extra time from now, 1 to 1440 minutes. Give this or until."
+        },
+        "until": {
+          "name": "Until",
+          "description": "When the extra time ends, instead of minutes (at most 24 hours from now)."
+        },
+        "replace_lock": {
+          "name": "Replace lock",
+          "description": "Microsoft keeps one override per platform, so extra time replaces a lock. Off (default): refused while the platform is locked, by this integration or by a parent. On: the lock is replaced by the extra time."
+        }
+      }
+    },
+    "cancel_time_bonus": {
+      "name": "Cancel Extra Time",
+      "description": "Cancel the extra time in force on a child's Xbox or Windows. Only extra time is cancelled: fails while the platform is locked (a lock is never lifted), and does nothing when no extra time is in force. Can answer with cancelled and reason or lock_in_force.",
+      "fields": {
+        "account_id": {
+          "name": "Account ID",
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
+        },
+        "platform": {
+          "name": "Platform",
+          "description": "Xbox (the default) or Windows."
         }
       }
     },
@@ -191,11 +258,15 @@
     },
     "set_screentime_limit": {
       "name": "Set Screen Time Limit",
-      "description": "Set the daily screen time allowance for a specific day of the week.",
+      "description": "Set the daily screen time allowance for a specific day of the week, for Windows or for the Xbox.",
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "day_of_week": {
           "name": "Day of Week",
@@ -208,16 +279,24 @@
         "minutes": {
           "name": "Minutes",
           "description": "Additional minutes of screen time."
+        },
+        "platform": {
+          "name": "Platform",
+          "description": "Windows (default) or Xbox. Xbox writes the limit the console enforces, through the Xbox Family Settings service: Xbox must be among the monitored platforms with the Xbox Family Settings sign-in linked."
         }
       }
     },
     "set_screentime_intervals": {
       "name": "Set Screen Time Intervals",
-      "description": "Set the allowed time window for screen time on a specific day.",
+      "description": "Set the allowed time window for screen time on a specific day, for Windows or for the Xbox (the Xbox allowed hours).",
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "day_of_week": {
           "name": "Day of Week",
@@ -238,6 +317,10 @@
         "end_minute": {
           "name": "End Minute",
           "description": "End minute (0 or 30)."
+        },
+        "platform": {
+          "name": "Platform",
+          "description": "Windows (default) or Xbox. Xbox sets the allowed hours the console enforces, through the Xbox Family Settings service, and keeps the day's limit: Xbox must be among the monitored platforms with the Xbox Family Settings sign-in linked."
         }
       }
     },
@@ -247,7 +330,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "app_id": {
           "name": "Application ID",
@@ -285,7 +372,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "app_id": {
           "name": "Application ID",
@@ -307,11 +398,15 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "website": {
           "name": "Website",
-          "description": "The domain to block."
+          "description": "The domain to block, or a list of domains. Every site is tried; when one fails, the call fails naming the sites done and the sites failed. Asked for a response, it answers the sites done."
         }
       }
     },
@@ -321,11 +416,15 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "website": {
           "name": "Website",
-          "description": "The domain to remove."
+          "description": "The domain to remove, or a list of domains. Every site is tried; when one fails, the call fails naming the sites done and the sites failed. Asked for a response, it answers the sites done."
         }
       }
     },
@@ -335,7 +434,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "enabled": {
           "name": "Enabled",
@@ -349,7 +452,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "age": {
           "name": "Age Rating",
@@ -363,7 +470,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "require_approval": {
           "name": "Require Approval",
@@ -377,7 +488,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account to lock."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         }
       }
     },
@@ -387,7 +502,11 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account to unlock."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         }
       }
     },
@@ -401,11 +520,65 @@
       "fields": {
         "account_id": {
           "name": "Account ID",
-          "description": "The user ID of the child account."
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
         },
         "website": {
           "name": "Website",
-          "description": "The domain to allow."
+          "description": "The domain to allow, or a list of domains. Every site is tried; when one fails, the call fails naming the sites done and the sites failed. Asked for a response, it answers the sites done."
+        }
+      }
+    },
+    "get_sites": {
+      "name": "Get Sites",
+      "description": "Return the child's blocked and allowed websites exactly as Microsoft stores them (absolute URLs), and whether the web filter is on. Call it with a response variable.",
+      "fields": {
+        "account_id": {
+          "name": "Account ID",
+          "description": "The user ID of the child account. Give this or an entity of the child."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
+        }
+      }
+    },
+    "pause_app": {
+      "name": "Pause App",
+      "description": "Block Windows or Xbox apps of a child for now. Each app's policy (its daily time limit, or none) is read from Microsoft and saved before its first pause, and kept while it is blocked; resume_app puts it back. Apps already blocked, or whose policy cannot be read, are not paused. A repeat pause keeps the first saved state, also after a restart; an app whose limit a parent changed since is left as it is. Answers with the apps paused, changed by a parent, skipped and failed; fails when every app failed.",
+      "fields": {
+        "account_id": {
+          "name": "Account ID",
+          "description": "The user ID of the child account."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
+        },
+        "apps": {
+          "name": "Apps",
+          "description": "App IDs as the Applications sensor lists them (x:... for Xbox, appx:... or win32:... for Windows)."
+        }
+      }
+    },
+    "resume_app": {
+      "name": "Resume App",
+      "description": "Unblock apps pause_app blocked, putting back the time limit each had before (or none), and forget their saved state. Without apps, every paused app of the child. An app someone unblocked or changed in the meantime is left as it is. Answers with the apps resumed, released, changed by a parent, skipped and failed; fails when every app failed.",
+      "fields": {
+        "account_id": {
+          "name": "Account ID",
+          "description": "The user ID of the child account."
+        },
+        "entity_id": {
+          "name": "Child entity",
+          "description": "Any Microsoft Family Safety entity of the child (or of one of its devices), instead of the account ID."
+        },
+        "apps": {
+          "name": "Apps",
+          "description": "App IDs to resume; leave empty for every paused app of the child."
         }
       }
     }

@@ -50,6 +50,17 @@ that surface on Home Assistant, especially on Python 3.14:
    child with empty data for the failing endpoint and records the failure in
    ``Account.roster_errors`` for the coordinator to surface.
 
+9. ``Account._get_overrides`` reads the device-limits overrides from the old
+   ``/v1`` route, counts extra time as a lock and knows Windows only by the
+   name "Windows" (Microsoft now also lists it as "Desktop"). The replacement
+   reads the ``/v4`` route with ``Plat-Info: ALL`` that the Family Safety app
+   and current pyfamilysafety use, and decides what is locked with
+   ``mobile_overrides``. An answer without the platforms list keeps the last
+   known locks instead of reading as "nothing locked". With no locks known
+   yet (the first poll, or only such answers so far) that child gets no locks
+   and the read is listed in its ``Account.roster_errors``, so one child
+   whose answer lacks the list never fails the update for every child.
+
 This module patches those paths while keeping token values out of the log.
 """
 from __future__ import annotations
@@ -62,8 +73,14 @@ import time
 from typing import Any
 
 import aiohttp
+from datetime import date, time as dt_time
+from urllib.parse import quote_plus
+
+from pyfamilysafety import FamilySafety
 from pyfamilysafety import application as _pfs_application
+from pyfamilysafety import const as _pfs_const
 from pyfamilysafety.account import Account
+from pyfamilysafety.helpers import API_TIMEZONE, localise_datetime
 from pyfamilysafety.api import FamilySafetyAPI
 from pyfamilysafety.authenticator import Authenticator
 from pyfamilysafety.authenticator.const import (
@@ -77,6 +94,15 @@ from pyfamilysafety.exceptions import HttpException, Unauthorized
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .mobile_overrides import (
+    MOBILE_OVERRIDES_PATH,
+    MOBILE_OVERRIDES_PLAT_INFO,
+    is_overrides_document,
+    mobile_blocked_platforms,
+    mobile_extra_time,
+    mobile_lock_of,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
 # Markers so we never double-patch.
@@ -89,6 +115,19 @@ _WEB_PROBE_PATCH_MARKER = "_hafs_web_probe_backoff_patch"
 _CONNECTION_STATE_PATCH_MARKER = "_hafs_connection_state_diagnostics_patch"
 _ROSTER_TOLERANCE_PATCH_MARKER = "_hafs_roster_tolerance_patch"
 _APP_PLATFORM_PATCH_MARKER = "_hafs_app_platform_patch"
+_APP_NAME_PATCH_MARKER = "_hafs_app_display_name_patch"
+_V4_OVERRIDES_PATCH_MARKER = "_hafs_v4_overrides_read_patch"
+_PARALLEL_ROSTER_PATCH_MARKER = "_hafs_parallel_roster_patch"
+_PARALLEL_PENDING_PATCH_MARKER = "_hafs_parallel_pending_patch"
+_PARALLEL_USAGE_PATCH_MARKER = "_hafs_parallel_usage_patch"
+
+# pyfamilysafety endpoint key for the /v4 overrides read.
+_V4_OVERRIDES_ENDPOINT = "hafs_get_override_device_restrictions_v4"
+#: Account attribute set while its blocked_platforms are a stand-in (no
+#: overrides document read yet), cleared by the first document.
+_OVERRIDES_UNREAD_ATTR = "_hafs_overrides_unread"
+#: Recorded in roster_errors when the overrides answer has no platform list.
+_NO_PLATFORM_LIST = "The device-limits overrides answer has no platform list"
 
 # Back off private account.microsoft.com probes after transport failures. Mobile
 # data continues to refresh normally during the backoff window.
@@ -113,6 +152,21 @@ def is_stale_roster_error(text: str) -> bool:
     """Return True for Microsoft's "device/node not found in roster" 404."""
     lowered = (text or "").lower()
     return any(marker in lowered for marker in _STALE_ROSTER_MARKERS)
+
+
+def locks_unknown(account: Any) -> bool:
+    """True while an account's Windows/Mobile locks have never been read.
+
+    Its ``blocked_platforms`` is then an empty stand-in that keeps the update
+    going (see _patch_v4_overrides_read and _patch_account_roster_tolerance),
+    not an answer: nothing may read it as "unlocked".
+    """
+    return getattr(account, _OVERRIDES_UNREAD_ATTR, False) is True
+
+
+def set_locks_read(account: Any) -> None:
+    """Mark an account's locks as read from an overrides document."""
+    setattr(account, _OVERRIDES_UNREAD_ATTR, False)
 
 
 def _empty_screentime_report() -> dict[str, Any]:
@@ -700,6 +754,124 @@ def _patch_app_platform() -> bool:
     return True
 
 
+def _app_block_body(app: Any, block_state: str) -> dict[str, Any]:
+    """pyfamilysafety's block/unblock body, with the app's name kept."""
+    return {
+        "appId": app.app_id,
+        "appTimeEnforcementPolicy": "WeekendAndWeekday",
+        "blockState": block_state,
+        "blocked": False,
+        "displayName": app.name or app.app_id,
+        "enabled": True,
+    }
+
+
+def _patch_app_display_name() -> bool:
+    """Keep an app's name when blocking or unblocking it.
+
+    pyfamilysafety 1.1.2's ``Application.block_app`` and ``unblock_app`` send
+    the app id as ``displayName``. Microsoft stores it, so every block or
+    unblock renamed the app to its id (``x:xboxplt:...``) in the activity
+    report and in this integration's Applications sensor. The body is
+    otherwise unchanged.
+    """
+    application = _pfs_application.Application
+    if getattr(application.block_app, _APP_NAME_PATCH_MARKER, False):
+        return False
+
+    async def _send(app: Any, block_state: str) -> None:
+        await app._api.send_request(
+            endpoint="set_app_policy",
+            body=_app_block_body(app, block_state),
+            USER_ID=app._user_id,
+            APP_ID=app.app_id,
+            platform=_pfs_application.get_platform(app.app_id),
+        )
+
+    async def _patched_block_app(self) -> None:
+        await _send(self, "BlockedAlways")
+        self.blocked = True
+
+    async def _patched_unblock_app(self) -> None:
+        await _send(self, "NotBlocked")
+        self.blocked = False
+
+    for func in (_patched_block_app, _patched_unblock_app):
+        setattr(func, _APP_NAME_PATCH_MARKER, True)
+    application.block_app = _patched_block_app
+    application.unblock_app = _patched_unblock_app
+    return True
+
+
+def _patch_v4_overrides_read() -> bool:
+    """Read the device-limits overrides from the /v4 route (see 9. above)."""
+    current = Account._get_overrides
+    if getattr(current, _V4_OVERRIDES_PATCH_MARKER, False):
+        return False
+    _pfs_const.ENDPOINTS[_V4_OVERRIDES_ENDPOINT] = {
+        "url": "{BASE_URL}" + MOBILE_OVERRIDES_PATH.replace("{child_id}", "{USER_ID}"),
+        "method": "GET",
+    }
+
+    async def _patched_get_overrides(self: Account) -> None:
+        response = await self._api.send_request(
+            endpoint=_V4_OVERRIDES_ENDPOINT,
+            platform=MOBILE_OVERRIDES_PLAT_INFO,
+            USER_ID=self.user_id,
+        )
+        state = response.get("json") if isinstance(response, dict) else None
+        if not is_overrides_document(state):
+            # An HTML page, an empty body (HTTP 204) or any other answer
+            # without the platforms list says nothing about the locks: reading
+            # it as "no locks" would show a locked child as unlocked. Keep the
+            # last known state.
+            if (
+                self.blocked_platforms is None
+                or getattr(self, _OVERRIDES_UNREAD_ATTR, False) is True
+            ):
+                # None known yet: only this child's locks are unknown (an
+                # empty stand-in, marked so nothing reads it as "unlocked"),
+                # listed as a roster error, instead of failing every child's
+                # update (Account.update gathers all requests).
+                if self.blocked_platforms is None:
+                    self.blocked_platforms = []
+                setattr(self, _OVERRIDES_UNREAD_ATTR, True)
+                errors = getattr(self, "roster_errors", None)
+                if isinstance(errors, dict):
+                    errors["overrides"] = _NO_PLATFORM_LIST
+                key = (str(self.user_id), "overrides")
+                _LOGGER.log(
+                    logging.DEBUG if key in _ROSTER_WARNED else logging.WARNING,
+                    "The device-limits overrides answer for %s has no platform "
+                    "list and no locks are known yet; showing them as unknown",
+                    self.user_id,
+                )
+                _ROSTER_WARNED.add(key)
+                return
+            _LOGGER.warning(
+                "The device-limits overrides answer for %s has no platform list; "
+                "keeping the last known locks",
+                self.user_id,
+            )
+            return
+        set_locks_read(self)
+        self.blocked_platforms = mobile_blocked_platforms(state)
+        self.extra_time = mobile_extra_time(state)
+        for entry in state.get("lockablePlatforms") or []:
+            if not isinstance(entry, dict):
+                continue
+            locked = mobile_lock_of(entry) is not None
+            for raw in entry.get("devices") or []:
+                device_id = str((raw or {}).get("deviceId") or "").replace("g:", "")
+                for device in self.devices or []:
+                    if getattr(device, "device_id", None) == device_id:
+                        device.update_blocked_status(locked)
+
+    setattr(_patched_get_overrides, _V4_OVERRIDES_PATCH_MARKER, True)
+    Account._get_overrides = _patched_get_overrides
+    return True
+
+
 def _patch_account_roster_tolerance() -> bool:
     """Keep loading a family member when Microsoft cannot resolve part of it.
 
@@ -758,10 +930,141 @@ def _patch_account_roster_tolerance() -> bool:
         if self.devices is None:
             self.devices = []
         if self.blocked_platforms is None:
+            # The overrides read failed (a stale roster answer) before any
+            # document was read: a stand-in, the locks stay unknown.
             self.blocked_platforms = []
+            setattr(self, _OVERRIDES_UNREAD_ATTR, True)
 
     setattr(_patched_update, _ROSTER_TOLERANCE_PATCH_MARKER, True)
     Account.update = _patched_update
+    return True
+
+
+def _patch_roster_parallel_members() -> bool:
+    """Load the family members together in ``FamilySafety.create``.
+
+    1.1.2's ``Account.from_dict`` awaits each member's ``update()`` in turn,
+    so a start costs one full per-member load per child (#100), while
+    ``FamilySafety.update`` already gathers them. Same accounts, same order,
+    the first error still propagates.
+    """
+    if getattr(Account.from_dict, _PARALLEL_ROSTER_PATCH_MARKER, False):
+        return False
+
+    async def _patched_from_dict(
+        cls, api: Any, raw_response: dict, experimental: bool
+    ) -> list[Account]:
+        accounts: list[Account] = []
+        for member in raw_response.get("members") or []:
+            if not member.get("isDigitalSafetyEnabled"):
+                continue
+            account = cls(api)
+            account.user_id = member.get("id")
+            account.role = member.get("role")
+            account.profile_picture = member.get("profilePicUrl")
+            account.first_name = member.get("user").get("firstName")
+            account.surname = member.get("user").get("lastName")
+            account.experimental = experimental
+            accounts.append(account)
+        await asyncio.gather(*(account.update() for account in accounts))
+        return accounts
+
+    setattr(_patched_from_dict, _PARALLEL_ROSTER_PATCH_MARKER, True)
+    Account.from_dict = classmethod(_patched_from_dict)
+    return True
+
+
+def _patch_create_parallel_pending() -> bool:
+    """Read the pending requests while the members load in ``create``.
+
+    1.1.2 reads them only after every member (about 2 s at each start);
+    ``FamilySafety.update`` already gathers them with the members.
+    """
+    if getattr(FamilySafety.create, _PARALLEL_PENDING_PATCH_MARKER, False):
+        return False
+
+    async def _patched_create(
+        cls, token, use_refresh_token: bool = False, experimental: bool = False
+    ) -> FamilySafety:
+        self = cls(await FamilySafetyAPI.create(token, use_refresh_token))
+        self.experimental = experimental
+
+        async def _members() -> None:
+            accounts = await self.api.send_request("get_accounts")
+            self.accounts = await Account.from_dict(
+                self.api, accounts.get("json"), experimental
+            )
+
+        jobs = [_members()]
+        if experimental:
+            jobs.append(self._get_pending_requests())
+        await asyncio.gather(*jobs)
+        return self
+
+    setattr(_patched_create, _PARALLEL_PENDING_PATCH_MARKER, True)
+    FamilySafety.create = classmethod(_patched_create)
+    return True
+
+
+def _patch_parallel_usage_reports() -> bool:
+    """Read the device and app usage reports of a member together.
+
+    1.1.2 sends them one after the other (about 0.7 s per child and poll).
+    Same requests; nothing is stored unless both succeed, as before.
+    """
+    if getattr(Account.get_screentime_usage, _PARALLEL_USAGE_PATCH_MARKER, False):
+        return False
+
+    async def _patched_get_screentime_usage(
+        self: Account,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        device_count: int = 4,
+        platform: str = "ALL",
+    ) -> dict:
+        default = start_time is None or end_time is None
+        if start_time is None:
+            start_time = localise_datetime(
+                datetime.combine(date.today(), dt_time(0, 0, 0), tzinfo=API_TIMEZONE)
+            )
+        if end_time is None:
+            end_time = localise_datetime(
+                datetime.combine(date.today(), dt_time(23, 59, 59), tzinfo=API_TIMEZONE)
+            )
+        begin = quote_plus(start_time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        end = quote_plus(end_time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        headers = {"Plat-Info": platform}
+        device_usage, application_usage = await asyncio.gather(
+            self._api.send_request(
+                endpoint="get_user_device_screentime_usage",
+                headers=headers,
+                USER_ID=self.user_id,
+                BEGIN_TIME=begin,
+                END_TIME=end,
+                DEVICE_COUNT=device_count,
+            ),
+            self._api.send_request(
+                endpoint="get_user_app_screentime_usage",
+                headers=headers,
+                USER_ID=self.user_id,
+                BEGIN_TIME=begin,
+                END_TIME=end,
+            ),
+        )
+        if not default:
+            return {
+                "devices": device_usage.get("json"),
+                "applications": application_usage.get("json"),
+            }
+        self.screentime_usage = device_usage.get("json")
+        aggregates = self.screentime_usage["deviceUsageAggregates"]
+        self.today_screentime_usage = aggregates["totalScreenTime"]
+        self.average_screentime_usage = aggregates["dailyAverage"]
+        self.application_usage = application_usage.get("json")
+        return self.screentime_usage
+
+    setattr(_patched_get_screentime_usage, _PARALLEL_USAGE_PATCH_MARKER, True)
+    Account.get_screentime_usage = _patched_get_screentime_usage
     return True
 
 
@@ -801,8 +1104,23 @@ def apply_patches(hass: HomeAssistant) -> None:
     if _patch_app_platform():
         applied.append("Plat-Info for win32 desktop apps")
 
+    if _patch_app_display_name():
+        applied.append("app name kept on block/unblock")
+
     if _patch_account_roster_tolerance():
         applied.append("per-member roster error tolerance")
+
+    if _patch_v4_overrides_read():
+        applied.append("v4 device-limits overrides read")
+
+    if _patch_roster_parallel_members():
+        applied.append("family members loaded together at start")
+
+    if _patch_create_parallel_pending():
+        applied.append("pending requests read during the start")
+
+    if _patch_parallel_usage_reports():
+        applied.append("device and app usage reports read together")
 
     if applied:
         _LOGGER.debug(

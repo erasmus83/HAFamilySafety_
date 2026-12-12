@@ -17,6 +17,7 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 from yarl import URL
@@ -25,6 +26,7 @@ from homeassistant.util import dt as dt_util
 
 from ._pyfamilysafety_compat import authenticator_access_token_expired
 from .const import DAY_KEYS
+from .mobile_overrides import MOBILE_OVERRIDES_PATH, MOBILE_OVERRIDES_PLAT_INFO
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +87,12 @@ def _parse_iso_utc(value: str) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _utc_iso(value: Any) -> Any:
+    """Give the activity report's naive UTC times an explicit offset (#65)."""
+    parsed = _parse_iso_utc(value) if value else None
+    return parsed.isoformat() if parsed else value
 
 
 def strip_bot_manager_cookies(cookies: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -181,18 +189,58 @@ def summarize_web_activity(web: Any, search: Any) -> dict[str, Any]:
                 sites.append({
                     "domain": entry["domain"],
                     "visits": int(entry.get("totalCountOfVisitsToDomain") or 0),
-                    "last_visit": entry.get("lastVisitToDomain"),
+                    "last_visit": _utc_iso(entry.get("lastVisitToDomain")),
                     "blocked": status == "blocked",
                 })
     sites.sort(key=lambda s: s["visits"], reverse=True)
-    searches = [
-        {"search": item.get("search"), "date": item.get("date"), "site": group.get("domain")}
-        for group in search.get("searched") or []
-        if isinstance(group, dict)
-        for item in group.get("searches") or []
-        if isinstance(item, dict) and item.get("search")
-    ]
-    searches.sort(key=lambda s: s["date"] or "", reverse=True)
+    # Blocked attempts per URL (#65): the URL tells whether a block is a false
+    # positive. Allowed URLs are not listed, there are far too many of them.
+    blocked_urls = []
+    for entry in web.get("blocked") or []:
+        if not isinstance(entry, dict):
+            continue
+        for visit in entry.get("visits") or []:
+            page = visit.get("pageVisit") if isinstance(visit, dict) else None
+            if isinstance(page, dict) and page.get("url"):
+                blocked_urls.append({
+                    "url": page["url"],
+                    "visits": int(visit.get("visitCount") or 1),
+                    "last_visit": visit.get("date"),
+                    "domain": entry.get("domain"),
+                })
+    blocked_urls.sort(key=lambda b: b["last_visit"] or "", reverse=True)
+    for row in blocked_urls:
+        row["last_visit"] = _utc_iso(row["last_visit"])
+    # One row per URL variant of a term: grouped by term like the Family
+    # dashboard, which shows the highest visitCount and the latest date (#65).
+    terms: dict[str, dict[str, Any]] = {}
+    for group in search.get("searched") or []:
+        if not isinstance(group, dict):
+            continue
+        for item in group.get("searches") or []:
+            if not isinstance(item, dict):
+                continue
+            term = item.get("search")
+            if isinstance(term, dict):
+                term = term.get("searchTerm")
+            if not isinstance(term, str) or not term.strip():
+                continue
+            row = {
+                "search": term,
+                "visits": int(item.get("visitCount") or 1),
+                "date": item.get("date"),
+                "site": group.get("domain"),
+            }
+            prev = terms.get(term)
+            if prev is None:
+                terms[term] = row
+                continue
+            prev["visits"] = max(prev["visits"], row["visits"])
+            if (row["date"] or "") > (prev["date"] or ""):
+                prev["date"], prev["site"] = row["date"], row["site"]
+    searches = sorted(terms.values(), key=lambda s: s["date"] or "", reverse=True)
+    for row in searches:
+        row["date"] = _utc_iso(row["date"])
     return {
         "report_available": available,
         "total_visits": sum(s["visits"] for s in sites),
@@ -200,6 +248,7 @@ def summarize_web_activity(web: Any, search: Any) -> dict[str, Any]:
         "blocked_count": sum(1 for s in sites if s["blocked"]),
         "sites": sites[:_WEB_ACTIVITY_LIMIT],
         "searches": searches[:_WEB_ACTIVITY_LIMIT],
+        "blocked_sites": blocked_urls[:_WEB_ACTIVITY_LIMIT],
     }
 
 
@@ -208,8 +257,14 @@ class FamilySafetyWebAPI:
 
     WEB_API_BASE = "https://account.microsoft.com"
 
-    def __init__(self, authenticator) -> None:
+    def __init__(
+        self, authenticator, session: aiohttp.ClientSession | None = None
+    ) -> None:
         self._authenticator = authenticator
+        #: Home Assistant's shared session (async_get_clientsession) for the
+        #: mobile API, which needs no cookies. Without one (tests, scripts) a
+        #: private session is created and closed by close().
+        self._shared_session = session
         self._session: aiohttp.ClientSession | None = None
         self._web_cookies: list[dict[str, Any]] | None = None
         self._web_csrf: str | None = None
@@ -233,6 +288,11 @@ class FamilySafetyWebAPI:
         self.accept_language = "en-US,en;q=0.9"
         #: child id -> (time.monotonic(), payload) of the last schedules GET.
         self._mobile_schedule_cache: dict[str, tuple[float, dict]] = {}
+        #: Schedule writes (Windows and Xbox) go one at a time. Each is a GET
+        #: then a PATCH of the same schedules document: several sent at once
+        #: (one per day, e.g. setting a whole week) mostly fail with dropped
+        #: connections, and an interleaved GET could send back a stale day.
+        self._mobile_schedule_write_lock = asyncio.Lock()
         # Keep authentication health separate from endpoint-specific failures.
         # A private endpoint may return 401/403 while the account.microsoft.com
         # Family browser session itself is still authenticated.
@@ -371,11 +431,15 @@ class FamilySafetyWebAPI:
         self._web_cookies = exported
         return True
 
+    #: Per-request timeout of the mobile API (the shared session has none).
+    _MOBILE_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
+
     async def _ensure_session(self) -> None:
+        if self._shared_session is not None and not self._shared_session.closed:
+            self._session = self._shared_session
+            return
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=30, connect=10)
-            )
+            self._session = aiohttp.ClientSession(timeout=self._MOBILE_TIMEOUT)
 
     async def _ensure_auth(self) -> None:
         """Use the single pyfamilysafety authenticator for mobile API auth.
@@ -421,7 +485,8 @@ class FamilySafetyWebAPI:
 
         async def do_request() -> dict | list | None:
             async with self._session.request(
-                method, url, headers=headers, json=json_data, params=params
+                method, url, headers=headers, json=json_data, params=params,
+                timeout=self._MOBILE_TIMEOUT,
             ) as resp:
                 return await self._handle_response(resp)
 
@@ -429,7 +494,10 @@ class FamilySafetyWebAPI:
             try:
                 return await do_request()
             except FamilySafetyWebAPIError as err:
-                if "status 401" not in str(err) and "status 403" not in str(err):
+                # Only 401 means an expired token. A 403 is a refusal (e.g. the
+                # web activity report of a child without Edge data): refreshing
+                # for it rotated the refresh token every 30 min for nothing.
+                if "status 401" not in str(err):
                     raise
                 await self._authenticator.perform_refresh()
                 headers.update(self._build_headers())
@@ -448,7 +516,8 @@ class FamilySafetyWebAPI:
                 return None
         text = await resp.text()
         raise FamilySafetyWebAPIError(
-            f"API request failed with status {resp.status}: {text[:200]}"
+            f"API request failed with status {resp.status}: {text[:200]}",
+            status=resp.status,
         )
 
     # ------------------------------------------------------------------
@@ -1233,6 +1302,16 @@ class FamilySafetyWebAPI:
                     try:
                         payload = await resp.json(content_type=None)
                     except (aiohttp.ContentTypeError, ValueError):
+                        if text.lstrip().startswith("<"):
+                            # A sign-in or interstitial page answered 200: every
+                            # /family/api endpoint answers JSON, so nothing was done.
+                            _set_error("NON_JSON_2XX")
+                            warn(
+                                "Family web API %s answered an HTML page with status %s; "
+                                "treating it as a failure",
+                                endpoint, resp.status,
+                            )
+                            return None
                         return {"success": True, "status": resp.status}
                     self._cache_relationship_tokens(payload)
                     return payload
@@ -1634,6 +1713,20 @@ class FamilySafetyWebAPI:
         )
         return result if isinstance(result, dict) else None
 
+    async def get_web_restrictions(self, child_id: str) -> dict:
+        """The child's web restrictions from the mobile API, with the site lists.
+
+        ``exceptions=true`` is what makes Microsoft include the blocked and
+        allowed websites (``exceptions``: ``{"website", "allowed"}``); without
+        it the list comes back empty. Raises when Microsoft answers no data.
+        """
+        result = await self._request(
+            "GET", f"/v1/WebRestrictions/{child_id}", params={"exceptions": "true"}
+        )
+        if not isinstance(result, dict):
+            raise FamilySafetyWebAPIError("WebRestrictions read returned no data")
+        return result
+
     async def get_device_overrides(self, child_id: str) -> dict | None:
         """Get device/platform overrides, preferring the current web route."""
         if self._web_cookies:
@@ -1645,9 +1738,47 @@ class FamilySafetyWebAPI:
             )
             if isinstance(result, dict):
                 return result
-        # Exact pyfamilysafety 1.1.2 compatibility fallback.
-        result = await self._request("GET", f"/v1/devicelimits/{child_id}/overrides")
-        return result if isinstance(result, dict) else None
+        return await self.get_mobile_device_overrides(child_id)
+
+    async def get_mobile_device_overrides(self, child_id: str) -> dict:
+        """The child's device-limits overrides from the mobile API, read fresh.
+
+        See mobile_overrides for the route and the answer's shape.
+        """
+        result = await self._request(
+            "GET",
+            MOBILE_OVERRIDES_PATH.format(child_id=child_id),
+            extra_headers={"Plat-Info": MOBILE_OVERRIDES_PLAT_INFO},
+        )
+        if not isinstance(result, dict):
+            raise FamilySafetyWebAPIError("The mobile overrides answer was not an object")
+        return result
+
+    async def set_mobile_device_override(
+        self,
+        child_id: str,
+        target: str,
+        override_type: str,
+        valid_until: datetime,
+        culture: str = "en-US",
+    ) -> dict | list | None:
+        """POST one device-limits override on the mobile API; return the answer.
+
+        ``target`` is the platform's ``appliesTo`` name from a read.
+        """
+        body = {
+            "target": target,
+            "overrideType": override_type,
+            "validUntil": dt_util.as_utc(valid_until).strftime("%Y-%m-%dT%H:%M:%S.000%z"),
+            "culture": culture,
+        }
+        _LOGGER.debug("Mobile device-limits override for %s: %s", child_id, body)
+        return await self._request(
+            "POST",
+            MOBILE_OVERRIDES_PATH.format(child_id=child_id),
+            json_data=body,
+            extra_headers={"Plat-Info": MOBILE_OVERRIDES_PLAT_INFO},
+        )
 
     # Each platform has its OWN override endpoint.  They are not one endpoint
     # parameterised by platformType -- Xbox lives under an /xbox/ path segment,
@@ -2147,6 +2278,21 @@ class FamilySafetyWebAPI:
         intervals: list[dict[str, str]] | None = None,
         platform: str = "Windows",
     ) -> None:
+        async with self._mobile_schedule_write_lock:
+            await self._patch_mobile_day_unlocked(
+                child_id, day_of_week, allowance_ms=allowance_ms,
+                intervals=intervals, platform=platform,
+            )
+
+    async def _patch_mobile_day_unlocked(
+        self,
+        child_id: str,
+        day_of_week: int,
+        *,
+        allowance_ms: int | None = None,
+        intervals: list[dict[str, str]] | None = None,
+        platform: str = "Windows",
+    ) -> None:
         payload = await self._get_mobile_schedules(child_id)
         schedule = self._mobile_platform_schedule(payload, platform)
         if schedule is None:
@@ -2176,18 +2322,19 @@ class FamilySafetyWebAPI:
         self, child_id: str, enabled: bool, platform: str = "Windows"
     ) -> bool:
         """Turn the platform's weekly schedule on or off, keeping its days intact."""
-        payload = await self._get_mobile_schedules(child_id)
-        await self._request(
-            "PATCH", f"/v4/devicelimits/schedules/{child_id}",
-            json_data={
-                "enabled": bool(enabled),
-                "appliesTo": platform,
-                "culture": "en-us",
-                "mode": payload.get("mode") or "PerDeviceType",
-                "time": self._mobile_now(),
-            },
-            extra_headers={"Plat-Info": "Windows"},
-        )
+        async with self._mobile_schedule_write_lock:
+            payload = await self._get_mobile_schedules(child_id)
+            await self._request(
+                "PATCH", f"/v4/devicelimits/schedules/{child_id}",
+                json_data={
+                    "enabled": bool(enabled),
+                    "appliesTo": platform,
+                    "culture": "en-us",
+                    "mode": payload.get("mode") or "PerDeviceType",
+                    "time": self._mobile_now(),
+                },
+                extra_headers={"Plat-Info": "Windows"},
+            )
         return True
 
     async def set_mobile_screentime_allowance(
@@ -2207,23 +2354,6 @@ class FamilySafetyWebAPI:
             child_id, day_of_week, intervals=self._slots_to_intervals(allowed_intervals)
         )
         return True
-
-    async def set_screentime_daily_allowance(
-        self,
-        child_id: str,
-        day_of_week: int,
-        hours: int,
-        minutes: int,
-        platform: str = "Windows",
-    ) -> dict | None:
-        day_name = DAY_KEYS[day_of_week]
-        result = await self._request(
-            "PATCH",
-            f"/v4/devicelimits/schedules/{child_id}",
-            json_data={day_name: {"allowance": f"{hours:02d}:{minutes:02d}:00"}},
-            extra_headers={"Plat-Info": platform},
-        )
-        return result if isinstance(result, dict) else None
 
     # App time limits (mobile aggregator, v3/AppLimits/policies), as the
     # Family Safety app sends them since 2026-10 (capture shared on #64):
@@ -2306,7 +2436,7 @@ class FamilySafetyWebAPI:
         body = {**self._app_limit_base(app_id, display_name), **{d: day for d in DAY_KEYS}}
         result = await self._request(
             "PATCH",
-            f"/v3/AppLimits/policies/{child_id}/{app_id}",
+            f"/v3/AppLimits/policies/{child_id}/{quote(str(app_id), safe=':')}",
             json_data=body,
             extra_headers={
                 "Plat-Info": self._APP_LIMIT_PLATFORMS.get(str(platform).lower(), "Windows")
@@ -2320,8 +2450,55 @@ class FamilySafetyWebAPI:
         """Remove the app's time limit: the same PATCH without the day keys."""
         result = await self._request(
             "PATCH",
-            f"/v3/AppLimits/policies/{child_id}/{app_id}",
+            f"/v3/AppLimits/policies/{child_id}/{quote(str(app_id), safe=':')}",
             json_data=self._app_limit_base(app_id, display_name),
+            extra_headers={
+                "Plat-Info": self._APP_LIMIT_PLATFORMS.get(str(platform).lower(), "Windows")
+            },
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def get_app_activity(
+        self, child_id: str, platform: str, days: int = 1
+    ) -> list[dict[str, Any]]:
+        """The app activity report's entries for one platform, last ``days`` days.
+
+        The per-app policy cannot be read directly: every GET on
+        v1-v4/AppLimits/policies answers 405. This report is the one source
+        of it: each entry is {appId, displayName, iconUrl, usage, policy,
+        blockState, isLegacyBlocked}, ``policy`` null for an app without a
+        limit, and every app is listed, used in the range or not. Plat-Info
+        is required (400 "The deviceInfo field is required" without it);
+        times are UTC. A range of 7 days or more answers 400
+        "BeginEndTimeRangeError".
+        """
+        days = max(1, min(int(days), 6))
+        end = datetime.now(timezone.utc).replace(microsecond=0)
+        begin = end - timedelta(days=days)
+        result = await self._request(
+            "GET",
+            f"/v4/activityReport/appUsage/{child_id}",
+            params={
+                "beginTime": begin.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "endTime": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            extra_headers={
+                "Plat-Info": self._APP_LIMIT_PLATFORMS.get(str(platform).lower(), "Windows")
+            },
+        )
+        entries = result.get("appActivity") if isinstance(result, dict) else None
+        if not isinstance(entries, list):
+            raise FamilySafetyWebAPIError("App activity report without appActivity")
+        return [entry for entry in entries if isinstance(entry, dict)]
+
+    async def write_app_policy(
+        self, child_id: str, app_id: str, platform: str, body: dict[str, Any]
+    ) -> dict | None:
+        """PATCH an app policy as given (app_pause.py builds the body)."""
+        result = await self._request(
+            "PATCH",
+            f"/v3/AppLimits/policies/{child_id}/{quote(str(app_id), safe=':')}",
+            json_data=body,
             extra_headers={
                 "Plat-Info": self._APP_LIMIT_PLATFORMS.get(str(platform).lower(), "Windows")
             },
@@ -2348,8 +2525,9 @@ class FamilySafetyWebAPI:
         ``{"op": "Add", "path": "/exceptions", "value": {"website": url,
         "allowed": false}}``; ``allowed: true`` puts it on the allowed list
         instead. The write answers 204 and the Family Safety app shows the
-        site right away, but the mobile ``GET /v1/WebRestrictions`` still
-        returns ``exceptions: []`` for it, so do not read back through it.
+        site right away. Read it back with get_web_restrictions: the mobile
+        ``GET /v1/WebRestrictions`` lists the sites only when asked with
+        ``?exceptions=true`` (without it, ``exceptions`` is always empty).
         Confirmed on a real account on 2026-10-27.
         """
         result = await self._request(
@@ -2438,7 +2616,11 @@ class FamilySafetyWebAPI:
         return result if isinstance(result, dict) else None
 
     async def close(self) -> None:
-        if self._session and not self._session.closed:
+        if (
+            self._session
+            and self._session is not self._shared_session
+            and not self._session.closed
+        ):
             await self._session.close()
         if self._web_session and not self._web_session.closed:
             await self._web_session.close()
@@ -2448,3 +2630,8 @@ class FamilySafetyWebAPI:
 
 class FamilySafetyWebAPIError(Exception):
     """Exception raised for API errors."""
+
+    def __init__(self, message: str = "", status: int | None = None) -> None:
+        super().__init__(message)
+        #: The HTTP status Microsoft answered, when it answered.
+        self.status = status

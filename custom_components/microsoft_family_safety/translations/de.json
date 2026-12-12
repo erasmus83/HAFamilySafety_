@@ -37,11 +37,11 @@
       },
       "check_mobile_proxy": {
         "title": "Microsoft-Anmeldung",
-        "description": "Melde dich mit dem Microsoft-Konto an, das die Familie verwaltet, und antworte mit **Ja**, wenn Microsoft „Angemeldet bleiben?“ fragt. Lass das geöffnete Anmeldefenster offen: Nach der sichtbaren Anmeldung wechselt Home Assistant zu einer Warteanzeige, während die Family-Sitzung und das mobile Token eingerichtet werden."
+        "description": "Melde dich mit dem Microsoft-Konto an, das die Familie verwaltet, und antworte mit **Ja**, wenn Microsoft „Angemeldet bleiben?“ fragt. Lass das geöffnete Anmeldefenster offen: Nach der sichtbaren Anmeldung wechselt Home Assistant zu einer Warteanzeige, während die Family-Sitzung und das mobile Token eingerichtet werden.\n\nEin Passkey funktioniert hier nicht, weil die Anmeldung über die Adresse von Home Assistant läuft und nicht über die von Microsoft: Bietet Microsoft einen an, wähle **Andere Möglichkeiten zum Anmelden** und melde dich mit Passwort oder Code an."
       },
       "check_proxy": {
         "title": "Microsoft Family-Websitzung",
-        "description": "**Melde dich im gerade geöffneten Fenster an**, mit dem Microsoft-Konto, das die Familie verwaltet, und antworte bei „Angemeldet bleiben?“ mit **Ja**.\n\nKomm dann hierher zurück und **warte**: Dieser Dialog läuft von selbst weiter, was nach der Anmeldung bis zu etwa einer Minute dauern kann. Klicke nicht erneut auf *Website öffnen*, außer das Microsoft-Fenster hat sich nie geöffnet oder wurde vor der Anmeldung geschlossen."
+        "description": "**Melde dich im gerade geöffneten Fenster an**, mit dem Microsoft-Konto, das die Familie verwaltet, und antworte bei „Angemeldet bleiben?“ mit **Ja**.\n\nKomm dann hierher zurück und **warte**: Dieser Dialog läuft von selbst weiter, was nach der Anmeldung bis zu etwa einer Minute dauern kann. Klicke nicht erneut auf *Website öffnen*, außer das Microsoft-Fenster hat sich nie geöffnet oder wurde vor der Anmeldung geschlossen.\n\nEin Passkey funktioniert hier nicht, weil die Anmeldung über die Adresse von Home Assistant läuft und nicht über die von Microsoft: Bietet Microsoft einen an, wähle **Andere Möglichkeiten zum Anmelden** und melde dich mit Passwort oder Code an."
       },
       "auth_success": {
         "title": "Microsoft Family Safety-Anmeldung abgeschlossen",
@@ -92,7 +92,7 @@
           "xbox_link": "Xbox-Limits, die Xbox-Sperre und die Xbox-Spielzeit laufen dann über den Dienst der Xbox-Family-Settings-App, mit eigener Anmeldung und ohne die Websitzung. Nur wenn Xbox ausgewählt ist. Die Verknüpfung erfolgt meist automatisch nach einer Anmeldung; aktiviere dies, wenn der Verbindungssensor xbox_family: not_linked anzeigt."
         }
       },
-      "xbox_link": {
+      "xbox_link_manual": {
         "title": "Xbox Family Settings verknüpfen",
         "description": "1. Öffne [diese Microsoft-Anmeldung]({url}) und melde dich mit dem Elternkonto an, das du in der Xbox-Family-Settings-App verwendest.\n2. Du landest auf einer leeren Seite, deren Adresse mit `{redirect_prefix}` beginnt. Kopiere die vollständige Adresse und füge sie innerhalb weniger Minuten unten ein.",
         "data": {
@@ -102,6 +102,9 @@
     },
     "error": {
       "xbox_link_failed": "Microsoft hat diese Adresse nicht akzeptiert. Melde dich mit dem neuen Link erneut an und füge die Adresse sofort ein."
+    },
+    "progress": {
+      "xbox_link": "Öffne [diese Microsoft-Anmeldung]({url}) und melde dich mit dem Elternkonto an, das du in der Xbox-Family-Settings-App verwendest. Sobald Microsoft die Anmeldung angenommen hat, zeigt das Fenster „Sign-in received“ und kann geschlossen werden; dieser Schritt geht dann von selbst weiter, ohne dass du etwas kopieren musst. Ist die Anmeldung nach 10 Minuten nicht abgeschlossen, kannst du stattdessen die Adresse einfügen. Ein Passkey funktioniert hier nicht, weil die Anmeldung über die Adresse von Home Assistant läuft und nicht über die von Microsoft: Bietet Microsoft einen an, wähle **Andere Möglichkeiten zum Anmelden** und melde dich mit Passwort oder Code an."
     }
   },
   "services": {
@@ -111,7 +114,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "app_id": {
           "name": "Anwendungs-ID",
@@ -125,7 +132,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "app_id": {
           "name": "Anwendungs-ID",
@@ -139,7 +150,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "platform": {
           "name": "Plattform",
@@ -157,11 +172,63 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "platform": {
           "name": "Plattform",
           "description": "Die Plattform (Windows, Xbox oder Mobile)."
+        }
+      }
+    },
+    "add_time_bonus": {
+      "name": "Extrazeit geben",
+      "description": "Gibt einem Kind Extrazeit auf der Xbox oder unter Windows, für einige Minuten oder bis zu einer Uhrzeit. Xbox: über den Dienst von Xbox Family Settings, dafür muss die Xbox-Family-Settings-Anmeldung verknüpft sein. Windows: über die mobile Family-Safety-API. Wird abgelehnt, solange die Plattform gesperrt ist, außer „Sperre ersetzen“ ist aktiv. Schlägt fehl, wenn Microsoft die Extrazeit nicht bestätigt oder die Plattform gesperrt bleibt. Kann mit added, until und replaced_lock antworten.",
+      "fields": {
+        "account_id": {
+          "name": "Konto-ID",
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
+        },
+        "platform": {
+          "name": "Plattform",
+          "description": "Xbox (Standard) oder Windows."
+        },
+        "minutes": {
+          "name": "Minuten",
+          "description": "Extrazeit ab jetzt, 1 bis 1440 Minuten. Gib dies oder „Bis“ an."
+        },
+        "until": {
+          "name": "Bis",
+          "description": "Wann die Extrazeit endet, statt Minuten (höchstens 24 Stunden ab jetzt)."
+        },
+        "replace_lock": {
+          "name": "Sperre ersetzen",
+          "description": "Microsoft führt nur eine Ausnahme pro Plattform, daher ersetzt Extrazeit eine Sperre. Aus (Standard): wird abgelehnt, solange die Plattform gesperrt ist, ob durch diese Integration oder durch ein Elternteil. Ein: Die Sperre wird durch die Extrazeit ersetzt."
+        }
+      }
+    },
+    "cancel_time_bonus": {
+      "name": "Extrazeit aufheben",
+      "description": "Hebt die laufende Extrazeit auf der Xbox oder unter Windows eines Kindes auf. Nur Extrazeit wird aufgehoben: Schlägt fehl, solange die Plattform gesperrt ist (eine Sperre wird nie gelöst), und tut nichts, wenn keine Extrazeit läuft. Kann mit cancelled und reason oder lock_in_force antworten.",
+      "fields": {
+        "account_id": {
+          "name": "Konto-ID",
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
+        },
+        "platform": {
+          "name": "Plattform",
+          "description": "Xbox (Standard) oder Windows."
         }
       }
     },
@@ -191,11 +258,15 @@
     },
     "set_screentime_limit": {
       "name": "Bildschirmzeit-Limit setzen",
-      "description": "Das tägliche Bildschirmzeit-Kontingent für einen Wochentag setzen.",
+      "description": "Das tägliche Bildschirmzeit-Kontingent für einen Wochentag setzen, für Windows oder für die Xbox.",
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "day_of_week": {
           "name": "Wochentag",
@@ -208,16 +279,24 @@
         "minutes": {
           "name": "Minuten",
           "description": "Zusätzliche Minuten."
+        },
+        "platform": {
+          "name": "Plattform",
+          "description": "Windows (Standard) oder Xbox. Xbox setzt das Limit, das die Konsole durchsetzt, über den Dienst „Xbox Family Settings“: Xbox muss unter den überwachten Plattformen ausgewählt und die Anmeldung für Xbox Family Settings verknüpft sein."
         }
       }
     },
     "set_screentime_intervals": {
       "name": "Bildschirmzeit-Fenster setzen",
-      "description": "Das erlaubte Zeitfenster für Bildschirmzeit an einem Wochentag setzen.",
+      "description": "Das erlaubte Zeitfenster für Bildschirmzeit an einem Wochentag setzen, für Windows oder für die Xbox (die erlaubten Xbox-Zeiten).",
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "day_of_week": {
           "name": "Wochentag",
@@ -238,6 +317,10 @@
         "end_minute": {
           "name": "Endminute",
           "description": "Endminute (0 oder 30)."
+        },
+        "platform": {
+          "name": "Plattform",
+          "description": "Windows (Standard) oder Xbox. Xbox setzt die erlaubten Zeiten, die die Konsole durchsetzt, über den Dienst „Xbox Family Settings“ und behält das Tageslimit bei: Xbox muss unter den überwachten Plattformen ausgewählt und die Anmeldung für Xbox Family Settings verknüpft sein."
         }
       }
     },
@@ -247,7 +330,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "app_id": {
           "name": "Anwendungs-ID",
@@ -285,7 +372,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "app_id": {
           "name": "Anwendungs-ID",
@@ -307,11 +398,15 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "website": {
           "name": "Website",
-          "description": "Die Domain."
+          "description": "Die Domain oder eine Liste von Domains. Jede Website wird versucht; schlägt eine fehl, schlägt der Aufruf fehl und nennt die erledigten und die fehlgeschlagenen Websites. Mit Antwort angefordert, nennt er die erledigten Websites."
         }
       }
     },
@@ -321,11 +416,15 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "website": {
           "name": "Website",
-          "description": "Die Domain."
+          "description": "Die Domain oder eine Liste von Domains. Jede Website wird versucht; schlägt eine fehl, schlägt der Aufruf fehl und nennt die erledigten und die fehlgeschlagenen Websites. Mit Antwort angefordert, nennt er die erledigten Websites."
         }
       }
     },
@@ -335,7 +434,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "enabled": {
           "name": "Aktiviert",
@@ -349,7 +452,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "age": {
           "name": "Altersfreigabe",
@@ -363,7 +470,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "require_approval": {
           "name": "Genehmigung erforderlich",
@@ -377,7 +488,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         }
       }
     },
@@ -387,7 +502,11 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         }
       }
     },
@@ -401,11 +520,65 @@
       "fields": {
         "account_id": {
           "name": "Konto-ID",
-          "description": "Die Benutzer-ID des Kinderkontos."
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
         },
         "website": {
           "name": "Website",
-          "description": "Die zu erlaubende Domain."
+          "description": "Die zu erlaubende Domain oder eine Liste von Domains. Jede Website wird versucht; schlägt eine fehl, schlägt der Aufruf fehl und nennt die erledigten und die fehlgeschlagenen Websites. Mit Antwort angefordert, nennt er die erledigten Websites."
+        }
+      }
+    },
+    "get_sites": {
+      "name": "Websites abrufen",
+      "description": "Gibt die gesperrten und erlaubten Websites des Kindes genau so zurück, wie Microsoft sie speichert (absolute URLs), und ob der Webfilter eingeschaltet ist. Mit einer Antwortvariable aufrufen.",
+      "fields": {
+        "account_id": {
+          "name": "Konto-ID",
+          "description": "Die Benutzer-ID des Kinderkontos. Gib diese oder eine Entität des Kindes an."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
+        }
+      }
+    },
+    "pause_app": {
+      "name": "App pausieren",
+      "description": "Windows- oder Xbox-Apps eines Kindes vorübergehend sperren. Die Richtlinie jeder App (ihr tägliches Zeitlimit oder keines) wird vor der ersten Pause bei Microsoft gelesen und gespeichert und bleibt während der Sperre erhalten; resume_app stellt sie wieder her. Bereits gesperrte Apps und Apps, deren Richtlinie nicht lesbar ist, werden nicht pausiert. Eine erneute Pause behält den zuerst gespeicherten Zustand, auch nach einem Neustart; hat ein Elternteil das Limit inzwischen geändert, bleibt die App unverändert. Antwortet mit den pausierten, von einem Elternteil geänderten, übersprungenen und fehlgeschlagenen Apps; schlägt fehl, wenn alle Apps fehlschlagen.",
+      "fields": {
+        "account_id": {
+          "name": "Konto-ID",
+          "description": "Die Benutzer-ID des Kinderkontos."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
+        },
+        "apps": {
+          "name": "Apps",
+          "description": "App-IDs, wie sie der Sensor „Applications“ auflistet (x:... für Xbox, appx:... oder win32:... für Windows)."
+        }
+      }
+    },
+    "resume_app": {
+      "name": "App fortsetzen",
+      "description": "Von pause_app gesperrte Apps wieder freigeben, mit dem Zeitlimit, das jede vorher hatte (oder keinem), und ihren gespeicherten Zustand verwerfen. Ohne Apps alle pausierten Apps des Kindes. Eine App, die inzwischen jemand freigegeben oder geändert hat, bleibt unverändert. Antwortet mit den fortgesetzten, freigegebenen, von einem Elternteil geänderten, übersprungenen und fehlgeschlagenen Apps; schlägt fehl, wenn alle Apps fehlschlagen.",
+      "fields": {
+        "account_id": {
+          "name": "Konto-ID",
+          "description": "Die Benutzer-ID des Kinderkontos."
+        },
+        "entity_id": {
+          "name": "Entität des Kindes",
+          "description": "Eine beliebige Microsoft-Family-Safety-Entität des Kindes (oder eines seiner Geräte), statt der Konto-ID."
+        },
+        "apps": {
+          "name": "Apps",
+          "description": "Fortzusetzende App-IDs; leer lassen für alle pausierten Apps des Kindes."
         }
       }
     }

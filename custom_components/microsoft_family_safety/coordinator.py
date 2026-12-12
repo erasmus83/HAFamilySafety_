@@ -7,19 +7,24 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from pyfamilysafety import FamilySafety
 from pyfamilysafety.account import Account
 from pyfamilysafety.application import Application
 from pyfamilysafety.device import Device
-from pyfamilysafety.enum import OverrideTarget, OverrideType
-from pyfamilysafety.exceptions import AggregatorException, HttpException
+from pyfamilysafety.exceptions import HttpException
 from yarl import URL
 
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    HomeAssistantError,
+    ServiceValidationError,
+)
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -28,10 +33,35 @@ from ._pyfamilysafety_compat import (
     _WEB_BACKOFF_SECONDS,
     apply_patches,
     is_stale_roster_error,
+    locks_unknown,
+    set_locks_read,
 )
-from .api_client import FamilySafetyWebAPI
+from .api_client import FamilySafetyWebAPI, FamilySafetyWebAPIError
+from .app_pause import AppPauser, app_limit_today
+from .mobile_overrides import (
+    MOBILE_OVERRIDE_ALLOW,
+    MOBILE_OVERRIDE_BLOCK,
+    MOBILE_OVERRIDE_CANCEL,
+    is_overrides_document,
+    mobile_blocked_platforms,
+    mobile_extra_time_of,
+    mobile_lock_of,
+    mobile_platform_entry,
+    mobile_platform_name,
+)
 from .auth.addon_client import AddonCookieClient
+from .screen_time import (
+    ALLOW_UNTIL,
+    BLOCK_UNTIL,
+    REASON_UNKNOWN,
+    active_until,
+    override as make_override,
+    parse_utc,
+    platform_allowance,
+    xbox_policy_override,
+)
 from .xbox_family_api import (
+    OVERRIDE_ALLOW,
     OVERRIDE_BLOCK,
     OVERRIDE_REVOKE,
     XboxFamilyAPI,
@@ -62,6 +92,8 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 STORAGE_KEY = f"{DOMAIN}.saved_screentime"
 STORAGE_VERSION = 1
+#: The lock or extra time that lock_platform replaced, per child and platform.
+HELD_OVERRIDES_STORAGE_KEY = f"{DOMAIN}.platform_locks"
 AUTH_STORAGE_VERSION = 1
 AUTH_NOTIFICATION_ID = "familysafety_auth_expired"
 ROSTER_NOTIFICATION_ID = "familysafety_roster_error"
@@ -76,6 +108,13 @@ _AUTOMATIC_WEB_REAUTH = frozenset(
 _FAMILY_AUTH_REQUIRED_POLLS = 2
 
 
+def _describe_error(err: Exception | None) -> str:
+    """An error for a message; a timeout's own text is empty."""
+    if isinstance(err, asyncio.TimeoutError):
+        return "no answer in time"
+    return str(err)
+
+
 def _range_to_slots(start_hour: int, start_minute: int, end_hour: int, end_minute: int) -> list[bool]:
     intervals = [False] * 48
     start_slot = (start_hour * 60 + start_minute) // 30
@@ -83,6 +122,14 @@ def _range_to_slots(start_hour: int, start_minute: int, end_hour: int, end_minut
     for i in range(start_slot, min(end_slot, 48)):
         intervals[i] = True
     return intervals
+
+
+#: Restore point key: which operation holds it ("lock" or "limits_off").
+SAVED_BY = "_saved_by"
+
+
+def _saved_by(operation: str) -> str:
+    return "lock" if operation == "lock" else "limits_off"
 
 
 def _policy_intervals_to_slots(day_data: dict[str, Any]) -> list[bool] | None:
@@ -155,6 +202,41 @@ def _ms_to_minutes(milliseconds: int | float | None) -> int:
     return int(milliseconds / 60000)
 
 
+def _web_enabled(web: Any) -> bool | None:
+    """The on/off of a web restrictions answer (Microsoft spells it "enabled")."""
+    if not isinstance(web, dict):
+        return None
+    value = web.get("enabled", web.get("isEnabled", web.get("IsEnabled")))
+    return value if isinstance(value, bool) else None
+
+
+def _stored_site_lists(web: Any) -> tuple[list[str], list[str]] | None:
+    """(blocked, allowed) exactly as Microsoft stores them; None if unreadable.
+
+    From ``exceptions`` (``{"website", "allowed"}``), else from
+    ``blockedSites`` / ``allowedSites``.
+    """
+    if not isinstance(web, dict):
+        return None
+    exceptions = web.get("exceptions", web.get("Exceptions"))
+    if isinstance(exceptions, list) and exceptions:
+        blocked: list[str] = []
+        allowed: list[str] = []
+        for item in exceptions:
+            if not isinstance(item, dict):
+                continue
+            site = item.get("website") or item.get("Website")
+            if isinstance(site, str) and site:
+                (allowed if item.get("allowed", item.get("Allowed")) else blocked).append(site)
+        return blocked, allowed
+    if isinstance(exceptions, list) or "blockedSites" in web or "allowedSites" in web:
+        return (
+            [s for s in web.get("blockedSites") or [] if isinstance(s, str)],
+            [s for s in web.get("allowedSites") or [] if isinstance(s, str)],
+        )
+    return None
+
+
 class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Fetch and coordinate Microsoft Family Safety state."""
 
@@ -212,6 +294,9 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._auth_notification_sent = False
         self._roster_notification_sent = False
         self._platform_override_until: dict[tuple[str, str], datetime] = {}
+        #: (child, platform) -> (when, the platform's overrides entry) as our
+        #: last mobile write left it; see _MOBILE_WRITE_GRACE.
+        self._mobile_writes: dict[tuple[str, str], tuple[datetime, dict]] = {}
         #: Children whose Xbox lock state is known: Microsoft's Xbox policy
         #: was read, or a web lock/unlock from here succeeded. Until then the
         #: Xbox lock switch reports unknown rather than "unlocked".
@@ -229,6 +314,15 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: monotonic time before which no silent Xbox link is attempted again.
         self._xbox_link_retry_at = 0.0
         self._xbox_auth_warned = False
+        #: Apps paused by pause_app, with the state resume_app puts back.
+        self.app_pauser = AppPauser(hass, entry.entry_id)
+        #: "account|platform" -> {prior, lock_until}: what lock_platform replaced
+        #: (see async_lock_platform). None until read from the store.
+        self._held_store: Store = Store(
+            hass, STORAGE_VERSION, f"{HELD_OVERRIDES_STORAGE_KEY}.{entry.entry_id}"
+        )
+        self._held_overrides: dict[str, dict[str, Any]] | None = None
+        self._held_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def _native_web_auth(self) -> bool:
@@ -288,6 +382,10 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         nothing to restore and overwrote the schedule with its default.
         """
         return str(account_id)
+
+    def has_saved_screentime(self, account_id: Any) -> bool:
+        """Whether a restore point (account lock / limits off) is kept for this child."""
+        return self._policy_key(account_id) in self._saved_screentime
 
     async def async_load_saved_screentime(self) -> None:
         data = await self._store.async_load()
@@ -417,7 +515,10 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 use_refresh_token=True,
                 experimental=True,
             )
-            self.web_api = FamilySafetyWebAPI(self.api.api.authenticator)
+            self.web_api = FamilySafetyWebAPI(
+                self.api.api.authenticator,
+                session=async_get_clientsession(self.hass),
+            )
             # Match the browser that created the session: Microsoft answers
             # (and names its pages) in this language.
             lang = self.hass.config.language or "en"
@@ -533,9 +634,31 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not self.entry.data.get(CONF_AUTH_URL):
                 self._request_reauth("web_credentials_missing")
 
-    def get_account(self, account_id: str) -> Account | None:
-        """Get the raw pyfamilysafety Account object."""
-        return self._accounts.get(account_id)
+    def account_data(self, account_id: Any) -> dict[str, Any] | None:
+        """A child's polled data, whether the id comes as int or str.
+
+        The roster keys accounts by Microsoft's id as the mobile API gives it
+        (an int), while service calls and the web API pass it as a str.
+        """
+        accounts = (self.data or {}).get("accounts") or {}
+        if account_id in accounts:
+            return accounts[account_id]
+        key = self._policy_key(account_id)
+        return next(
+            (value for acc_id, value in accounts.items() if self._policy_key(acc_id) == key),
+            None,
+        )
+
+    def get_account(self, account_id: Any) -> Account | None:
+        """Get the raw pyfamilysafety Account object, whether the id is int or str."""
+        account = self._accounts.get(account_id)
+        if account is not None:
+            return account
+        key = self._policy_key(account_id)
+        return next(
+            (acc for acc_id, acc in self._accounts.items() if self._policy_key(acc_id) == key),
+            None,
+        )
 
     def get_device(self, device_id: str) -> Device | None:
         """Get the raw pyfamilysafety Device object."""
@@ -543,7 +666,13 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def get_application(self, account_id: str, app_id: str) -> Application | None:
         """Get a raw pyfamilysafety Application object."""
-        account = self._accounts.get(account_id)
+        account = self.get_account(account_id)
+        if account is None:
+            # The roster may key accounts by int while services pass a str.
+            account = next(
+                (a for key, a in self._accounts.items() if str(key) == str(account_id)),
+                None,
+            )
         if account is None:
             return None
         try:
@@ -551,12 +680,55 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (IndexError, ValueError):
             return None
 
+    async def async_pause_app(self, account_id: str, apps: list[str]) -> dict[str, Any]:
+        """Block apps, saving each one's policy before its first pause (app_pause.py)."""
+        return await self.app_pauser.async_pause(self, account_id, apps)
+
+    async def async_resume_app(
+        self, account_id: str, apps: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Put back what pause_app saved (every paused app of the child by default)."""
+        return await self.app_pauser.async_resume(self, account_id, apps)
+
+    async def async_write_app_policy(
+        self, account_id: str, app_id: str, platform: str, body: dict[str, Any],
+        *, blocked: bool,
+    ) -> dict | None:
+        """Write a whole app policy through the mobile API, then refresh.
+
+        Returns Microsoft's answer (the policy as it now stands, when given).
+        """
+        if not self.web_api:
+            raise HomeAssistantError("Mobile API not initialized")
+        answer = await self.web_api.write_app_policy(str(account_id), app_id, platform, body)
+        app = self.get_application(account_id, app_id)
+        if app is not None:
+            app.blocked = blocked
+        await self.async_request_refresh()
+        return answer
+
+    def paused_apps(self, account_id: Any) -> dict[str, str]:
+        """app id -> ``ours`` (still blocked by our pause) or ``parent`` (unblocked since)."""
+        result: dict[str, str] = {}
+        for app_id in self.app_pauser.saved(account_id):
+            app = self.get_application(str(account_id), app_id)
+            result[app_id] = "parent" if app is not None and not app.blocked else "ours"
+        return result
+
     async def async_block_app(self, account_id: str, app_id: str) -> None:
-        """Block an application."""
+        """Block an application without wiping its limit (a paused one stays paused)."""
+        if await self.app_pauser.async_block(self, account_id, app_id):
+            return
+        if await self.app_pauser.async_block_live(self, account_id, app_id):
+            await self.async_request_refresh()
+            return
         await self._async_set_app_blocked(account_id, app_id, True)
 
     async def async_unblock_app(self, account_id: str, app_id: str) -> None:
-        """Unblock an application."""
+        """Unblock an application without wiping its limit (a paused one is resumed)."""
+        if await self.app_pauser.async_unblock(self, account_id, app_id):
+            await self.async_request_refresh()
+            return
         await self._async_set_app_blocked(account_id, app_id, False)
 
     async def _async_set_app_blocked(
@@ -618,7 +790,29 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 pretty = platform.capitalize()
                 if pretty not in blocked:
                     blocked.append(pretty)
+        for (acct, platform), (written, entry) in list(self._mobile_writes.items()):
+            if now - written >= self._MOBILE_WRITE_GRACE:
+                self._mobile_writes.pop((acct, platform), None)
+            elif acct == str(account.user_id):
+                # Microsoft's GET lags behind its writes: our write's answer wins.
+                blocked = [p for p in blocked if p.lower() != platform.lower()]
+                if mobile_lock_of(entry) is not None:
+                    blocked.append(platform)
         return blocked
+
+    def _merge_extra_time(self, account: Account) -> dict[str, str]:
+        """Platform -> end of the mobile extra time (AllowUntil) in force, our recent writes first."""
+        now = dt_util.utcnow()
+        extra = dict(getattr(account, "extra_time", None) or {})
+        for (acct, platform), (written, entry) in self._mobile_writes.items():
+            if acct != str(account.user_id) or now - written >= self._MOBILE_WRITE_GRACE:
+                continue
+            until = mobile_extra_time_of(entry, now)
+            if until is not None:
+                extra[platform] = until.isoformat()
+            else:
+                extra.pop(platform, None)
+        return extra
 
     def _apply_xbox_lock_state(
         self,
@@ -694,14 +888,117 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         account_data["blocked_platforms"] = blocked
         account_data["xbox_lock_known"] = key[0] in self._xbox_lock_known
 
+    # lock_platform / unlock_platform remember what the lock replaced. The first
+    # lock of a platform reads the override in force (a parent's lock, extra
+    # time, or nothing) and keeps it in a Store, so a restart in between does
+    # not lose it; a second lock keeps what the first one saved. unlock_platform
+    # puts a saved lock or extra time back while it has not run out, and
+    # cancels otherwise. Windows and Mobile go through the mobile v4 overrides.
+
+    @staticmethod
+    def _held_key(account_id: Any, platform: str) -> str:
+        return f"{account_id}|{platform.lower()}"
+
+    async def _async_load_held_overrides(self) -> dict[str, dict[str, Any]]:
+        if self._held_overrides is None:
+            data = await self._held_store.async_load()
+            if not isinstance(data, dict):
+                data = {}
+            self._held_overrides = {
+                str(key): value for key, value in data.items() if isinstance(value, dict)
+            }
+        return self._held_overrides
+
+    async def _async_override_in_force(
+        self, account_id: str, platform: str
+    ) -> tuple[dict[str, Any] | None, dict | None]:
+        """The lock or extra time in force before a lock, and the mobile entry read.
+
+        Returns ``(override, entry)``: ``override`` is a blockUntil/allowUntil
+        record or None (nothing in force, or it could not be read, which
+        leaves unlock to cancel as before); ``entry`` is the platform's mobile
+        overrides entry, so the lock does not read it a second time.
+        """
+        try:
+            if platform.lower() == "xbox":
+                xuid = await self._xapprove_xuid_for(account_id)
+                if xuid is None:
+                    return None, None
+                answer = await self.xbox_family.async_get_overrides(xuid)
+                for kind, override_type in (
+                    (BLOCK_UNTIL, OVERRIDE_BLOCK), (ALLOW_UNTIL, OVERRIDE_ALLOW)
+                ):
+                    found = self._xapprove_override_of(answer, override_type)
+                    if found is not None:
+                        until = self._xapprove_until(found.get("validUntil"))
+                        return make_override(kind, until), None
+                return None, None
+            if self.web_api is None:
+                return None, None
+            entry = mobile_platform_entry(
+                await self._async_read_mobile_overrides(str(account_id)), platform
+            )
+        except Exception as err:  # noqa: BLE001 - unreadable: nothing to put back
+            _LOGGER.info(
+                "Could not read the %s override of %s before locking; unlock will cancel: %s",
+                platform, account_id, _describe_error(err),
+            )
+            return None, None
+        lock = mobile_lock_of(entry)
+        if lock is not None:
+            return make_override(BLOCK_UNTIL, parse_utc(lock.get("validUntil"))), entry
+        extra = mobile_extra_time_of(entry)
+        return (make_override(ALLOW_UNTIL, extra) if extra else None), entry
+
     async def async_lock_platform(
         self, account_id: str, platform: str, valid_until: datetime | None = None
     ) -> None:
-        account = self._accounts.get(account_id)
+        account = self.get_account(account_id)
         if account is None:
             raise ValueError(f"Account {account_id} not found")
-        until = valid_until or (dt_util.now() + timedelta(hours=24))
+        until = dt_util.as_utc(valid_until or (dt_util.now() + timedelta(hours=24)))
+        key = self._held_key(self._policy_key(account_id), platform)
+        async with self._held_locks.setdefault(key, asyncio.Lock()):
+            held = await self._async_load_held_overrides()
+            saved = held.get(key)
+            entry = None
+            if saved is None or (parse_utc(saved.get("lock_until")) or until) <= dt_util.utcnow():
+                # First lock (or ours ran out on its own): remember what is in force.
+                prior, entry = await self._async_override_in_force(account_id, platform)
+                saved = {"prior": prior}
+            await self._async_lock_platform_now(account, account_id, platform, until, entry)
+            held[key] = {**saved, "lock_until": until.isoformat()}
+            await self._held_store.async_save(held)
 
+    async def async_unlock_platform(self, account_id: str, platform: str) -> None:
+        """Put back the lock or extra time the first lock replaced, else cancel."""
+        account = self.get_account(account_id)
+        if account is None:
+            raise ValueError(f"Account {account_id} not found")
+        key = self._held_key(self._policy_key(account_id), platform)
+        async with self._held_locks.setdefault(key, asyncio.Lock()):
+            held = await self._async_load_held_overrides()
+            prior = (held.get(key) or {}).get("prior")
+            until = active_until(prior)
+            if until is None:
+                await self._async_unlock_platform_now(account, account_id, platform)
+            elif prior["type"] == BLOCK_UNTIL:
+                await self._async_lock_platform_now(account, account_id, platform, until)
+            elif platform.lower() == "xbox":
+                await self.async_add_time_bonus(account_id, platform, until, replace_lock=True)
+            else:
+                await self._async_windows_time_bonus(account_id, until, True, platform)
+            if held.pop(key, None) is not None:
+                await self._held_store.async_save(held)
+
+    async def _async_lock_platform_now(
+        self,
+        account: Account,
+        account_id: str,
+        platform: str,
+        until: datetime,
+        entry: dict | None = None,
+    ) -> None:
         if platform.lower() == "xbox" and (xuid := await self._xapprove_xuid_for(account_id)):
             try:
                 result = await self.xbox_family.async_create_override(
@@ -722,9 +1019,9 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "xapprove accepted the Xbox lock but reports no block; trying the web path"
                 )
 
-        # Windows AND Xbox both have a working web override endpoint; they are
-        # separate paths, not one endpoint parameterised by platform (see
-        # FamilySafetyWebAPI.supports_platform_override).
+        # The Xbox falls back to its web override endpoint. Windows and Mobile
+        # go through the mobile v4 overrides only, where the lock in force and
+        # the extra time are read and written in one place.
         #
         # Xbox previously fell straight through to the pyfamilysafety mobile
         # aggregator below.  That aggregator still ACCEPTS and STORES an Xbox
@@ -733,7 +1030,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Xbox *usage* onto the web report-v3 endpoint around 2026-08-20.  The
         # result was a lock that read as applied and did nothing.
         if (
-            FamilySafetyWebAPI.supports_platform_override(platform)
+            platform.lower() in self._WEB_LOCK_STATE_PLATFORMS
             and self._native_web_auth
             and self.web_api is not None
             and self.web_api.has_web_cookies
@@ -745,20 +1042,13 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     account_id, platform, "blockUntil", date_time
                 )
             except Exception as err:
-                if platform.lower() in self._WEB_LOCK_STATE_PLATFORMS:
-                    raise HomeAssistantError(
-                        f"Could not lock {platform}: the Family web request failed ({err})"
-                    ) from err
-                _LOGGER.debug(
-                    "%s web override unavailable; falling back to mobile API: %s",
-                    platform, err,
-                )
-            else:
-                self._platform_override_until[(str(account_id), platform.lower())] = until_utc
-                if platform.lower() in self._WEB_LOCK_STATE_PLATFORMS:
-                    self._xbox_lock_known.add(str(account_id))
-                await self.async_request_refresh()
-                return
+                raise HomeAssistantError(
+                    f"Could not lock {platform}: the Family web request failed ({err})"
+                ) from err
+            self._platform_override_until[(str(account_id), platform.lower())] = until_utc
+            self._xbox_lock_known.add(str(account_id))
+            await self.async_request_refresh()
+            return
 
         # The mobile API still accepts an Xbox override but the console ignores
         # it, so reporting success here would tell automations the console is
@@ -768,44 +1058,204 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"Cannot lock {platform}: it can only be locked through the Family "
                 "web session, which is not available. Re-authenticate the integration."
             )
-        # pyfamilysafety formats the value with a literal "Z": give it real UTC.
         await self._override_platform_mobile(
-            account, account_id, platform, OverrideType.UNTIL,
-            dt_util.as_utc(until).replace(tzinfo=None),
+            account, account_id, platform, MOBILE_OVERRIDE_BLOCK, until, entry
         )
+
+    #: Microsoft's GET of the mobile overrides lags behind its writes: a Cancel
+    #: whose answer listed nothing was still listed by a GET a second later,
+    #: and a block cleared in the app for minutes. For this long after a write
+    #: of ours, its answer stands for that platform over what a GET says.
+    _MOBILE_WRITE_GRACE = timedelta(minutes=2)
+    #: Pauses (seconds) before the reads that judge a write whose own answer
+    #: is unusable (an error such as HTTP 500, or no overrides document).
+    _MOBILE_READBACK_DELAYS: tuple[float, ...] = (0.0, 3.0, 3.0)
+    #: What a mobile overrides request can fail with: an error answer, no
+    #: answer in time, or (HttpException) a token refresh that failed after a
+    #: 401/403, which the mobile client does not wrap.
+    _MOBILE_REQUEST_ERRORS = (FamilySafetyWebAPIError, HttpException, asyncio.TimeoutError)
+
+    def _remember_mobile_write(self, child: str, state: Any, platform: str) -> None:
+        """Keep the platform's entry of a state our write left (see above)."""
+        entry = mobile_platform_entry(state, mobile_platform_name(platform))
+        if entry is not None:
+            self._mobile_writes[(child, mobile_platform_name(entry.get("appliesTo")))] = (
+                dt_util.utcnow(), entry,
+            )
+
+    def _with_recent_writes(self, child: str, state: Any) -> Any:
+        """A GET's overrides, with our writes of the last minutes standing over it."""
+        if not is_overrides_document(state):
+            return state
+        now = dt_util.utcnow()
+        platforms = []
+        for entry in state["lockablePlatforms"]:
+            name = mobile_platform_name((entry or {}).get("appliesTo")) if isinstance(entry, dict) else ""
+            written = self._mobile_writes.get((child, name))
+            if written is not None and now - written[0] < self._MOBILE_WRITE_GRACE:
+                if entry.get("overrides") != written[1].get("overrides"):
+                    _LOGGER.debug(
+                        "The %s overrides read for %s differ from our write %s ago; "
+                        "keeping what the write answered",
+                        name, child, now - written[0],
+                    )
+                entry = {**entry, "overrides": written[1].get("overrides") or []}
+            platforms.append(entry)
+        return {**state, "lockablePlatforms": platforms}
+
+    async def _async_read_mobile_overrides(self, child: str) -> dict:
+        """GET the mobile overrides, our recent writes standing over a lagging answer."""
+        return self._with_recent_writes(
+            child, await self.web_api.get_mobile_device_overrides(child)
+        )
+
+    async def _async_post_mobile_override(
+        self,
+        child: str,
+        target: str,
+        override_type: str,
+        until: datetime,
+        settled: Callable[[Any], bool],
+    ) -> tuple[Any, Exception | None, Exception | None]:
+        """POST one mobile override; return ``(state, write_error, read_error)``.
+
+        ``state`` is the POST's own answer when it is an overrides document.
+        Otherwise (an error such as HTTP 500, which Microsoft has answered to
+        writes it applied, a timeout, which can also come after the write was
+        applied, or no document) the overrides are read up to
+        len(_MOBILE_READBACK_DELAYS) times, stopping at the first read for
+        which ``settled`` holds; ``state`` is then the last read (None, with
+        ``read_error``, when no read succeeded). A read that answers no
+        overrides document (``{}``, an error object) counts as a failed read.
+        A state from the POST answer,
+        or a settled read, is remembered for _MOBILE_WRITE_GRACE.
+        """
+        write_error: Exception | None = None
+        reply: Any = None
+        try:
+            reply = await self.web_api.set_mobile_device_override(
+                child, target, override_type, until
+            )
+        except self._MOBILE_REQUEST_ERRORS as err:
+            write_error = err
+        if write_error is None and is_overrides_document(reply):
+            self._remember_mobile_write(child, reply, target)
+            return reply, None, None
+        state: Any = None
+        read_error: Exception | None = None
+        for delay in self._MOBILE_READBACK_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                answer = await self.web_api.get_mobile_device_overrides(child)
+            except self._MOBILE_REQUEST_ERRORS as err:
+                read_error = err
+                continue
+            if not is_overrides_document(answer):
+                # {} or an error object lists no lock: never a settled unlock,
+                # nor the state when no read gives the document.
+                read_error = FamilySafetyWebAPIError(
+                    "the read answered no overrides document"
+                )
+                continue
+            state = answer
+            read_error = None
+            if settled(state):
+                self._remember_mobile_write(child, state, target)
+                break
+        return state, write_error, (read_error if state is None else None)
 
     async def _override_platform_mobile(
         self,
         account: Account,
         account_id: str,
         platform: str,
-        override: OverrideType,
+        override_type: str,
         until: datetime | None = None,
+        entry: dict | None = None,
     ) -> None:
-        """Send a mobile override; judge a Microsoft 500 by the state it leaves."""
-        try:
-            await account.override_device(
-                OverrideTarget.from_pretty(platform), override, until
+        """Lock (BlockUntil) or unlock (Cancel) a platform on the mobile API.
+
+        The target name is read from Microsoft's own list first ("Windows" is
+        also listed as "Desktop"), unless the caller just read the platform's
+        ``entry``. The outcome is decided by the overrides
+        document the POST answers with; when the POST fails (Microsoft has
+        answered HTTP 500 both to overrides it applied and to a cancel it did
+        not apply) or answers no document, by reads retried for a few
+        seconds (see _async_post_mobile_override). Never by the last poll.
+        """
+        if self.web_api is None:
+            raise HomeAssistantError(
+                f"Cannot change {platform}: the Family Safety mobile API is not connected yet."
             )
-        except AggregatorException as err:
-            # Seen on 2026-11-05: HTTP 500 "aggregator error", override applied anyway.
-            await self.async_refresh()
-            accounts = (self.data or {}).get("accounts", {})
-            blocked = accounts.get(str(account_id), {}).get("blocked_platforms", [])
-            if (platform in blocked) != (override == OverrideType.UNTIL):
-                raise HomeAssistantError(
-                    f"Microsoft answered an error and {platform} has not changed yet; "
-                    "check its state after the next update before trying again."
-                ) from err
-            _LOGGER.info("Microsoft answered 500 but the %s override was applied", platform)
-            return
+        child = str(account_id)
+        lock = override_type == MOBILE_OVERRIDE_BLOCK
+        verb = "lock" if lock else "unlock"
+        try:
+            if entry is None:
+                entry = mobile_platform_entry(
+                    await self._async_read_mobile_overrides(child), platform
+                )
+        except self._MOBILE_REQUEST_ERRORS as err:
+            raise HomeAssistantError(
+                f"Could not read the {platform} overrides, so nothing was sent: "
+                f"{_describe_error(err)}"
+            ) from err
+        if entry is None:
+            raise HomeAssistantError(
+                f"Microsoft lists no {platform} device limits for this child, "
+                f"so there is nothing to {verb}."
+            )
+
+        def locked(state: Any) -> bool:
+            return any(p.lower() == platform.lower() for p in mobile_blocked_platforms(state))
+
+        state, write_error, read_error = await self._async_post_mobile_override(
+            child,
+            str(entry.get("appliesTo")),
+            override_type,
+            until or dt_util.utcnow(),
+            lambda state: locked(state) == lock,
+        )
+        if state is None:
+            # No answer and no read says what happened: never report success.
+            await self.async_request_refresh()
+            answer = (
+                f"answered an error to the {platform} {verb} "
+                f"({_describe_error(write_error)})"
+                if write_error is not None
+                else f"accepted the {platform} {verb} without saying what changed"
+            )
+            raise HomeAssistantError(
+                f"Microsoft {answer}, and the overrides could not be read back "
+                f"({_describe_error(read_error)}); check its state before trying again."
+            ) from (write_error or read_error)
+        account.blocked_platforms = mobile_blocked_platforms(
+            self._with_recent_writes(child, state)
+        )
+        set_locks_read(account)
+        if locked(state) != lock:
+            await self.async_request_refresh()
+            answer = (
+                f"answered an error ({_describe_error(write_error)})"
+                if write_error
+                else "accepted it"
+            )
+            listed = "still lists a lock" if not lock else "lists no lock"
+            raise HomeAssistantError(
+                f"Could not {verb} {platform}: Microsoft {answer}, but its "
+                f"overrides {listed}. Check the Family Safety app before trying again."
+            ) from write_error
+        if write_error is not None:
+            _LOGGER.info(
+                "Microsoft answered an error but the %s %s was applied: %s",
+                platform, verb, _describe_error(write_error),
+            )
         await self.async_request_refresh()
 
-    async def async_unlock_platform(self, account_id: str, platform: str) -> None:
-        account = self._accounts.get(account_id)
-        if account is None:
-            raise ValueError(f"Account {account_id} not found")
-
+    async def _async_unlock_platform_now(
+        self, account: Account, account_id: str, platform: str
+    ) -> None:
         if platform.lower() == "xbox" and (xuid := await self._xapprove_xuid_for(account_id)):
             # The Xbox app's "revoke" (type 100) is the only release captured so
             # far; the read-back decides whether it lifted a block too.
@@ -829,7 +1279,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
 
         if (
-            FamilySafetyWebAPI.supports_platform_override(platform)
+            platform.lower() in self._WEB_LOCK_STATE_PLATFORMS
             and self._native_web_auth
             and self.web_api is not None
             and self.web_api.has_web_cookies
@@ -845,20 +1295,13 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     account_id, platform, "cancel", date_time
                 )
             except Exception as err:
-                if platform.lower() in self._WEB_LOCK_STATE_PLATFORMS:
-                    raise HomeAssistantError(
-                        f"Could not unlock {platform}: the Family web request failed ({err})"
-                    ) from err
-                _LOGGER.debug(
-                    "%s web cancel unavailable; falling back to mobile API: %s",
-                    platform, err,
-                )
-            else:
-                self._platform_override_until.pop((str(account_id), platform.lower()), None)
-                if platform.lower() in self._WEB_LOCK_STATE_PLATFORMS:
-                    self._xbox_lock_known.add(str(account_id))
-                await self.async_request_refresh()
-                return
+                raise HomeAssistantError(
+                    f"Could not unlock {platform}: the Family web request failed ({err})"
+                ) from err
+            self._platform_override_until.pop((str(account_id), platform.lower()), None)
+            self._xbox_lock_known.add(str(account_id))
+            await self.async_request_refresh()
+            return
 
         # As for the lock: a mobile-API Xbox cancel does nothing on the console,
         # so fail and keep the lock state as it is rather than report "unlocked".
@@ -868,7 +1311,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "web session, which is not available. Re-authenticate the integration."
             )
         await self._override_platform_mobile(
-            account, account_id, platform, OverrideType.CANCEL
+            account, account_id, platform, MOBILE_OVERRIDE_CANCEL
         )
         self._platform_override_until.pop((str(account_id), platform.lower()), None)
 
@@ -993,13 +1436,27 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     async def async_set_screentime_limit(
-        self, child_id: str, day_of_week: int, hours: int, minutes: int
+        self,
+        child_id: str,
+        day_of_week: int,
+        hours: int,
+        minutes: int,
+        platform: str = "Windows",
     ) -> None:
+        if platform == "Xbox":
+            await self.async_set_xbox_screentime_limit(child_id, day_of_week, hours, minutes)
+            return
+        if platform != "Windows":
+            raise ValueError("platform must be Windows or Xbox")
         if not 0 <= day_of_week <= 6:
             raise ValueError("day_of_week must be between 0 and 6")
         if hours < 0 or minutes < 0 or minutes > 59 or hours * 60 + minutes > 1440:
             raise ValueError("screen-time allowance must be between 0 and 24 hours")
-        await self._set_screentime_allowance(child_id, day_of_week, hours, minutes)
+        async with self._account_lock(child_id):
+            await self._set_screentime_allowance(child_id, day_of_week, hours, minutes)
+            await self._update_saved_day(
+                child_id, day_of_week, allowance=f"{hours:02d}:{minutes:02d}:00"
+            )
         self._update_cached_day(
             child_id, day_of_week, allowance=f"{hours:02d}:{minutes:02d}:00"
         )
@@ -1013,7 +1470,15 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         start_minute: int,
         end_hour: int,
         end_minute: int,
+        platform: str = "Windows",
     ) -> None:
+        if platform == "Xbox":
+            await self.async_set_xbox_allowed_hours(
+                child_id, day_of_week, start_hour, start_minute, end_hour, end_minute
+            )
+            return
+        if platform != "Windows":
+            raise ValueError("platform must be Windows or Xbox")
         if not 0 <= day_of_week <= 6:
             raise ValueError("day_of_week must be between 0 and 6")
         start_total = start_hour * 60 + start_minute
@@ -1021,9 +1486,41 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not 0 <= start_total < end_total <= 1440:
             raise ValueError("screen-time interval end must be later than start")
         slots = _range_to_slots(start_hour, start_minute, end_hour, end_minute)
-        await self._set_screentime_intervals(child_id, day_of_week, slots)
+        async with self._account_lock(child_id):
+            await self._set_screentime_intervals(child_id, day_of_week, slots)
+            await self._update_saved_day(child_id, day_of_week, slots=slots)
         self._update_cached_day(child_id, day_of_week, slots=slots)
         await self.async_request_refresh()
+
+    async def _update_saved_day(
+        self,
+        child_id: str,
+        day_of_week: int,
+        *,
+        allowance: str | None = None,
+        slots: list[bool] | None = None,
+    ) -> None:
+        """Carry a day written during a lock or "limits off" into the restore point.
+
+        Otherwise the unlock (or "limits on") writes the old day back and the
+        parent's change is lost.
+        """
+        saved = self._saved_screentime.get(self._policy_key(child_id))
+        if not saved:
+            return
+        daily = saved.get("dailyRestrictions") or saved.get("DailyRestrictions")
+        if not isinstance(daily, dict):
+            return
+        day_key = DAY_KEYS[day_of_week]
+        key = day_key if day_key in daily or day_key.capitalize() not in daily else day_key.capitalize()
+        day = dict(daily.get(key) or {})
+        if allowance is not None:
+            day.pop("Allowance", None)
+            day["allowance"] = allowance
+        if slots is not None:
+            day["timeline"] = list(slots)
+        daily[key] = day
+        await self._async_save_screentime()
 
     def _update_cached_day(
         self,
@@ -1040,7 +1537,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         right after its start would send the old start back to Microsoft and
         undo the first write (seen with a script setting both in a row).
         """
-        account = ((self.data or {}).get("accounts") or {}).get(child_id)
+        account = self.account_data(child_id)
         policy = account.get("screentime_policy") if isinstance(account, dict) else None
         daily = policy.get("dailyRestrictions") if isinstance(policy, dict) else None
         if not isinstance(daily, dict):
@@ -1083,6 +1580,269 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         await self.async_request_refresh()
 
+    # --- Xbox extra time (add_time_bonus / cancel_time_bonus) -----------------
+    #: How far the extra time Microsoft reads back may be from what was asked.
+    _BONUS_TOLERANCE = timedelta(minutes=2)
+
+    @staticmethod
+    def _xapprove_until(value: Any) -> datetime | None:
+        """An xapprove validUntil as UTC; one without an offset is UTC too."""
+        parsed = dt_util.parse_datetime(str(value or ""))
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt_util.UTC)
+        return dt_util.as_utc(parsed)
+
+    @classmethod
+    def _xapprove_override_of(
+        cls, answer: dict[str, Any] | None, override_type: int
+    ) -> dict | None:
+        """The override of override_type in force in an xapprove answer, if any.
+
+        Entries whose validUntil has passed are ignored; among several, the
+        one ending last is returned (one without a readable end counts as in
+        force and ending last).
+        """
+        now = dt_util.utcnow()
+        best: dict | None = None
+        best_until: datetime | None = None
+        for override in (answer or {}).get("overrides") or []:
+            if not isinstance(override, dict) or override.get("overrideType") != override_type:
+                continue
+            until = cls._xapprove_until(override.get("validUntil"))
+            if until is not None and until <= now:
+                continue
+            if best is None or (
+                best_until is not None and (until is None or until > best_until)
+            ):
+                best, best_until = override, until
+        return best
+
+    async def _async_bonus_xuid(self, account_id: str, platform: str) -> str:
+        """The child's Xbox user id for extra time, or a clear error.
+
+        Extra time goes through the Xbox Family Settings service only; Windows
+        has no request for it that could be confirmed.
+        """
+        if str(platform).lower() != "xbox":
+            raise HomeAssistantError("Extra time can only be given on the Xbox.")
+        if not any(str(key) == str(account_id) for key in self._accounts):
+            raise ValueError(f"Account {account_id} not found")
+        xuid = await self._xapprove_xuid_for(account_id)
+        if xuid is None:
+            raise HomeAssistantError(
+                "Xbox extra time needs Xbox among the monitored platforms and the Xbox "
+                "Family Settings sign-in linked (Connection sensor: xbox_family), and "
+                "the child must be on the Xbox family."
+            )
+        return xuid
+
+    async def _async_xbox_overrides(self, xuid: str, what: str) -> dict[str, Any]:
+        try:
+            return await self.xbox_family.async_get_overrides(xuid)
+        except XboxFamilyError as err:
+            raise HomeAssistantError(
+                f"Could not read the Xbox overrides, so {what}: {err}"
+            ) from err
+
+    async def async_add_time_bonus(
+        self,
+        account_id: str,
+        platform: str,
+        until: datetime,
+        replace_lock: bool = False,
+    ) -> dict[str, Any]:
+        """Give a child extra time on the Xbox (or Windows) until ``until``.
+
+        The Xbox Family Settings app's own "add time" (xapprove override 1).
+        Microsoft keeps one Xbox override, so extra time replaces a lock: while
+        one is in force (ours or a parent's) this is refused unless
+        ``replace_lock``. It succeeds only when Microsoft's answer lists the
+        extra time ending when asked and no lock left in force. Windows goes
+        through the mobile device-limits overrides (_async_windows_time_bonus).
+        """
+        if str(platform).lower() == "windows":
+            return await self._async_windows_time_bonus(account_id, until, replace_lock)
+        xuid = await self._async_bonus_xuid(account_id, platform)
+        until = dt_util.as_utc(until)
+        current = await self._async_xbox_overrides(xuid, "no extra time was given")
+        lock = self._xapprove_override_of(current, OVERRIDE_BLOCK)
+        if lock is not None and not replace_lock:
+            raise HomeAssistantError(
+                f"The Xbox is locked (until {lock.get('validUntil')}); extra time would "
+                "lift that lock. Pass replace_lock: true to replace it."
+            )
+        try:
+            answer = await self.xbox_family.async_create_override(xuid, OVERRIDE_ALLOW, until)
+        except XboxFamilyError as err:
+            raise HomeAssistantError(f"Could not give Xbox extra time: {err}") from err
+        allow = self._xapprove_override_of(answer, OVERRIDE_ALLOW)
+        valid_until = self._xapprove_until((allow or {}).get("validUntil"))
+        if valid_until is None or abs(valid_until - until) > self._BONUS_TOLERANCE:
+            _LOGGER.debug("Xbox extra time not confirmed by xapprove: answer %s", answer)
+            raise HomeAssistantError(
+                "Microsoft did not confirm the Xbox extra time "
+                f"(asked until {until.isoformat()}, answer: {allow or 'no extra time'})."
+            )
+        key = (str(account_id), "xbox")
+        self._xbox_lock_known.add(key[0])
+        if self._xapprove_override_of(answer, OVERRIDE_BLOCK) is not None:
+            await self.async_request_refresh()
+            raise HomeAssistantError(
+                "Microsoft recorded the Xbox extra time but the Xbox is still locked; "
+                "unlock it with unlock_platform first."
+            )
+        # The extra time replaced any lock.
+        self._platform_override_until.pop(key, None)
+        await self.async_request_refresh()
+        return {
+            "added": True,
+            "until": dt_util.as_local(valid_until).isoformat(),
+            "replaced_lock": lock is not None,
+        }
+
+    async def async_cancel_time_bonus(self, account_id: str, platform: str) -> dict[str, Any]:
+        """Cancel the Xbox extra time in force, and nothing else.
+
+        The Xbox Family Settings app's revoke (override 100) is sent only when
+        extra time is in force and no lock is: the revoke would lift a lock too,
+        and a lock (from this integration or from a parent) is never touched
+        here. With a lock in force this fails; with no extra time in force it
+        does nothing and says so. Windows: _async_windows_cancel_time_bonus.
+        """
+        if str(platform).lower() == "windows":
+            return await self._async_windows_cancel_time_bonus(account_id)
+        xuid = await self._async_bonus_xuid(account_id, platform)
+        current = await self._async_xbox_overrides(xuid, "nothing was cancelled")
+        if self._xapprove_override_of(current, OVERRIDE_BLOCK) is not None:
+            raise HomeAssistantError(
+                "The Xbox is locked, so nothing was cancelled: the revoke would lift "
+                "the lock as well. Use unlock_platform to end the lock."
+            )
+        if self._xapprove_override_of(current, OVERRIDE_ALLOW) is None:
+            _LOGGER.info("No Xbox extra time in force for account %s; nothing to cancel", account_id)
+            return {"cancelled": False, "reason": "no_extra_time"}
+        try:
+            answer = await self.xbox_family.async_create_override(
+                xuid, OVERRIDE_REVOKE, dt_util.utcnow() + timedelta(minutes=10)
+            )
+        except XboxFamilyError as err:
+            raise HomeAssistantError(f"Could not cancel the Xbox extra time: {err}") from err
+        await self.async_request_refresh()
+        if self._xapprove_override_of(answer, OVERRIDE_ALLOW) is not None:
+            raise HomeAssistantError("Microsoft left the Xbox extra time in place.")
+        lock = self._xapprove_override_of(answer, OVERRIDE_BLOCK)
+        if lock is not None:
+            _LOGGER.warning(
+                "After cancelling the Xbox extra time of account %s, Microsoft lists a "
+                "lock until %s",
+                account_id, lock.get("validUntil"),
+            )
+        return {"cancelled": True, "lock_in_force": lock is not None}
+
+    async def _async_windows_overrides_entry(
+        self, account_id: str, what: str, platform: str = "Windows"
+    ) -> tuple[str, dict]:
+        """The child id and its Windows (or Mobile) entry of the mobile overrides, or a clear error."""
+        if not any(str(key) == str(account_id) for key in self._accounts):
+            raise ValueError(f"Account {account_id} not found")
+        if self.web_api is None:
+            raise HomeAssistantError(
+                f"{platform} extra time needs the Family Safety mobile API, which is not connected yet."
+            )
+        child = str(account_id)
+        try:
+            state = await self._async_read_mobile_overrides(child)
+        except self._MOBILE_REQUEST_ERRORS as err:
+            raise HomeAssistantError(
+                f"Could not read the {platform} overrides, so {what}: {_describe_error(err)}"
+            ) from err
+        entry = mobile_platform_entry(state, platform)
+        if entry is None:
+            raise HomeAssistantError(
+                f"Microsoft lists no {platform} device limits for this child, so {what}."
+            )
+        return child, entry
+
+    async def _async_windows_time_bonus(
+        self, account_id: str, until: datetime, replace_lock: bool, platform: str = "Windows"
+    ) -> dict[str, Any]:
+        """Windows extra time: an AllowUntil override on the mobile API.
+
+        Same rules as the Xbox: refused while Windows is locked unless
+        ``replace_lock``, and a success only when Microsoft lists the extra
+        time ending when asked and no lock left in force. ``platform`` is
+        "Mobile" only when unlock_platform puts back the Mobile extra time.
+        """
+        until = dt_util.as_utc(until)
+        child, entry = await self._async_windows_overrides_entry(
+            account_id, "no extra time was given", platform
+        )
+        lock = mobile_lock_of(entry)
+        if lock is not None and not replace_lock:
+            raise HomeAssistantError(
+                f"{platform} is locked (until {lock.get('validUntil')}); extra time would "
+                "lift that lock. Pass replace_lock: true to replace it."
+            )
+
+        def granted_until(state: Any) -> datetime | None:
+            got = mobile_extra_time_of(mobile_platform_entry(state, platform))
+            return got if got is not None and abs(got - until) <= self._BONUS_TOLERANCE else None
+
+        state, write_error, read_error = await self._async_post_mobile_override(
+            child, str(entry.get("appliesTo")), MOBILE_OVERRIDE_ALLOW, until,
+            lambda state: granted_until(state) is not None,
+        )
+        await self.async_request_refresh()
+        valid_until = granted_until(state) if state is not None else None
+        if valid_until is None:
+            error = write_error or read_error
+            _LOGGER.debug("%s extra time not confirmed: answer %s", platform, state)
+            raise HomeAssistantError(
+                f"Microsoft did not confirm the {platform} extra time"
+                + (f" ({_describe_error(error)})" if error else "") + "."
+            ) from error
+        if mobile_lock_of(mobile_platform_entry(state, platform)) is not None:
+            raise HomeAssistantError(
+                f"Microsoft recorded the {platform} extra time but {platform} is still locked; "
+                "unlock it with unlock_platform first."
+            )
+        return {
+            "added": True,
+            "until": dt_util.as_local(valid_until).isoformat(),
+            "replaced_lock": lock is not None,
+        }
+
+    async def _async_windows_cancel_time_bonus(self, account_id: str) -> dict[str, Any]:
+        """End the Windows extra time in force with a Cancel, never touching a lock."""
+        child, entry = await self._async_windows_overrides_entry(account_id, "nothing was cancelled")
+        if mobile_lock_of(entry) is not None:
+            raise HomeAssistantError(
+                "Windows is locked, so nothing was cancelled: the cancel would lift the "
+                "lock as well. Use unlock_platform to end the lock."
+            )
+        if mobile_extra_time_of(entry) is None:
+            return {"cancelled": False, "reason": "no_extra_time"}
+
+        def ended(state: Any) -> bool:
+            return mobile_extra_time_of(mobile_platform_entry(state, "Windows")) is None
+
+        state, write_error, read_error = await self._async_post_mobile_override(
+            child, str(entry.get("appliesTo")), MOBILE_OVERRIDE_CANCEL, dt_util.utcnow(), ended,
+        )
+        await self.async_request_refresh()
+        if state is None or not ended(state):
+            error = write_error or read_error
+            raise HomeAssistantError(
+                "Microsoft left the Windows extra time in place"
+                + (f" ({_describe_error(error)})" if error else "") + "."
+            ) from error
+        return {
+            "cancelled": True,
+            "lock_in_force": mobile_lock_of(mobile_platform_entry(state, "Windows")) is not None,
+        }
+
     # --- Xbox Family Settings API (xapprove) ---------------------------------
     @property
     def _xapprove_active(self) -> bool:
@@ -1123,6 +1883,48 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except XboxFamilyError as err:
             _LOGGER.warning("Xbox Family Settings lookup failed: %s", err)
             return None
+
+    async def _xapprove_xuid_required(self, child_id: str) -> str:
+        """xuid for a write that must go through xapprove, or a clear refusal.
+
+        Used where no other path reaches the console: the Xbox schedule on the
+        Family Safety mobile API accepts writes the console does not enforce.
+        """
+        if not self.xbox_features:
+            raise HomeAssistantError(
+                "Xbox is not enabled for this Microsoft Family Safety entry: tick Xbox "
+                "in the integration options and link the Xbox Family Settings sign-in"
+            )
+        if not self.xbox_family.linked:
+            raise HomeAssistantError(
+                "The Xbox Family Settings sign-in is not linked: link it from the "
+                "integration options"
+            )
+        if not self.xbox_family.usable:
+            raise HomeAssistantError(
+                "Microsoft refused the Xbox Family Settings sign-in: link it again "
+                "from the integration options"
+            )
+        account = next(
+            (a for key, a in self._accounts.items() if str(key) == str(child_id)), None
+        )
+        if account is None:
+            raise HomeAssistantError(f"No child account {child_id} in this family")
+        try:
+            xuid = await self._async_xbox_xuid(account)
+        except XboxFamilyAuthError as err:
+            raise HomeAssistantError(
+                "Microsoft refused the Xbox Family Settings sign-in: link it again "
+                f"from the integration options ({err})"
+            ) from err
+        except XboxFamilyError as err:
+            raise HomeAssistantError(f"Could not look up the child's Xbox account: {err}") from err
+        if xuid is None:
+            raise HomeAssistantError(
+                f"Child account {child_id} could not be matched to an Xbox account: the "
+                "first and last name must match exactly one child in the Xbox family"
+            )
+        return xuid
 
     def _xbox_web_gates(self, xapprove: dict[str, Any] | None) -> tuple[bool, bool]:
         """Whether the web Xbox policy and the web usage report may be read.
@@ -1227,34 +2029,36 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info("Silent Xbox Family Settings link failed: %r", err)
 
     def _set_xbox_policy_field(self, child_id: str, update) -> None:
-        account = ((self.data or {}).get("accounts") or {}).get(child_id)
+        account = self.account_data(child_id)
         policy = account.get("xbox_screentime_policy") if isinstance(account, dict) else None
         if isinstance(policy, dict):
             update(policy)
             self.async_update_listeners()
 
     async def async_set_xbox_screentime_limit(
-        self, child_id: str, day_of_week: int, hours: int, minutes: int
+        self,
+        child_id: str,
+        day_of_week: int,
+        hours: int,
+        minutes: int,
     ) -> None:
-        """Set one day of the Xbox schedule (the one the console enforces)."""
-        if not self.web_api:
-            raise RuntimeError("Web API not initialized")
+        """Set one day of the Xbox schedule (the one the console enforces).
+
+        Only through xapprove: the console does not enforce the Xbox schedule
+        of the Family Safety mobile API, so a write there would be accepted and
+        change nothing. Without xapprove the write is refused.
+        """
         if not 0 <= day_of_week <= 6:
             raise ValueError("day_of_week must be between 0 and 6")
         if hours < 0 or minutes < 0 or minutes > 59 or hours * 60 + minutes > 1440:
             raise ValueError("screen-time allowance must be between 0 and 24 hours")
-        xuid = await self._xapprove_xuid_for(child_id)
-        if xuid is not None:
-            try:
-                await self.xbox_family.async_set_day(
-                    xuid, day_of_week, minutes=hours * 60 + minutes
-                )
-            except XboxFamilyError as err:
-                raise HomeAssistantError(f"Could not set the Xbox limit: {err}") from err
-        else:
-            await self.web_api.set_mobile_xbox_screentime_allowance(
-                child_id, day_of_week, hours, minutes
+        xuid = await self._xapprove_xuid_required(child_id)
+        try:
+            await self.xbox_family.async_set_day(
+                xuid, day_of_week, minutes=hours * 60 + minutes
             )
+        except XboxFamilyError as err:
+            raise HomeAssistantError(f"Could not set the Xbox limit: {err}") from err
         day = DAY_KEYS[day_of_week]
 
         def _update(policy: dict) -> None:
@@ -1265,20 +2069,66 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._set_xbox_policy_field(child_id, _update)
         await self.async_request_refresh()
 
+    async def async_set_xbox_allowed_hours(
+        self,
+        child_id: str,
+        day_of_week: int,
+        start_hour: int,
+        start_minute: int,
+        end_hour: int,
+        end_minute: int,
+    ) -> None:
+        """Set one day's Xbox allowed hours, keeping the day's allowance.
+
+        Only through xapprove: the console does not enforce the Xbox schedule
+        of the Family Safety mobile API.
+        """
+        if not 0 <= day_of_week <= 6:
+            raise ValueError("day_of_week must be between 0 and 6")
+        if start_minute not in (0, 30) or end_minute not in (0, 30):
+            raise ValueError("Xbox allowed hours start and end on the hour or half hour")
+        start_total = start_hour * 60 + start_minute
+        end_total = end_hour * 60 + end_minute
+        if not 0 <= start_total < end_total <= 1440:
+            raise ValueError(
+                "Xbox allowed hours must end later the same day than they start "
+                "(24:00 at the latest)"
+            )
+        xuid = await self._xapprove_xuid_required(child_id)
+        try:
+            await self.xbox_family.async_set_day(
+                xuid, day_of_week, intervals=[(start_total, end_total)]
+            )
+        except XboxFamilyError as err:
+            raise HomeAssistantError(f"Could not set the Xbox allowed hours: {err}") from err
+        day = DAY_KEYS[day_of_week]
+
+        def _update(policy: dict) -> None:
+            entry = (policy.get("dailyRestrictions") or {}).get(day)
+            if isinstance(entry, dict):
+                entry["allowedIntervals"] = [
+                    {
+                        "begin": f"{start_total // 60:02d}:{start_total % 60:02d}",
+                        "end": f"{end_total // 60:02d}:{end_total % 60:02d}",
+                    }
+                ]
+
+        self._set_xbox_policy_field(child_id, _update)
+        await self.async_request_refresh()
+
     async def async_set_xbox_schedule_enabled(self, child_id: str, enabled: bool) -> None:
-        """Turn the Xbox schedule on or off, keeping its days as they are."""
-        if not self.web_api:
-            raise RuntimeError("Web API not initialized")
-        xuid = await self._xapprove_xuid_for(child_id)
-        if xuid is not None:
-            # xapprove takes isEnabled with one day; send today unchanged.
-            today = (dt_util.now().weekday() + 1) % 7  # DAY_KEYS: 0 = Sunday
-            try:
-                await self.xbox_family.async_set_day(xuid, today, enabled=enabled)
-            except XboxFamilyError as err:
-                raise HomeAssistantError(f"Could not switch the Xbox limits: {err}") from err
-        else:
-            await self.web_api.set_mobile_schedule_enabled(child_id, enabled, platform="Xbox")
+        """Turn the Xbox schedule on or off, keeping its days as they are.
+
+        Only through xapprove, like the day limits: the console does not
+        enforce the Xbox schedule of the Family Safety mobile API.
+        """
+        xuid = await self._xapprove_xuid_required(child_id)
+        # xapprove takes isEnabled with one day; send today unchanged.
+        today = (dt_util.now().weekday() + 1) % 7  # DAY_KEYS: 0 = Sunday
+        try:
+            await self.xbox_family.async_set_day(xuid, today, enabled=enabled)
+        except XboxFamilyError as err:
+            raise HomeAssistantError(f"Could not switch the Xbox limits: {err}") from err
 
         def _update(policy: dict) -> None:
             policy["isEnabled"] = bool(enabled)
@@ -1293,34 +2143,106 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Microsoft accepted it: show the new state now. The refresh below is
         # debounced, and until it runs the switch would fall back to the value
         # of the previous poll.
-        account = ((self.data or {}).get("accounts") or {}).get(child_id)
+        account = self.account_data(child_id)
         if isinstance(account, dict):
             account["app_limits_enabled"] = bool(enabled)
             self.async_update_listeners()
         await self.async_request_refresh()
 
-    async def async_block_website(self, child_id: str, website: str) -> None:
-        if not self.web_api:
-            raise RuntimeError("Web API not initialized")
-        await self.web_api.block_website(child_id, website)
-        await self.async_request_refresh()
+    async def _async_change_websites(
+        self, service: str, child_id: str, websites: str | list[str]
+    ) -> dict[str, list[str]]:
+        """Send one website change per site (each is its own PATCH).
 
-    async def async_remove_website(self, child_id: str, website: str) -> None:
+        Every site is tried, also after one fails, and a failure fails the
+        call naming the sites done and the sites failed, so a caller knows
+        exactly which ones to retry. On success the answer lists the sites
+        done (``failed`` is then empty).
+        """
         if not self.web_api:
             raise RuntimeError("Web API not initialized")
-        await self.web_api.remove_website(child_id, website)
-        await self.async_request_refresh()
+        write = getattr(self.web_api, service)
+        given = [websites] if isinstance(websites, str) else list(websites)
+        # One change per site as Microsoft stores it: "example.com",
+        # "https://example.com" and "EXAMPLE.com" are the same site, and the
+        # first spelling given is the one sent.
+        sites: dict[str, str] = {}
+        for site in given:
+            site = str(site or "").strip()
+            if site:
+                sites.setdefault(FamilySafetyWebAPI._website_url(site).lower(), site)
+        if not sites:
+            raise ServiceValidationError(f"{service}: give at least one website.")
+        done: list[str] = []
+        failed: dict[str, str] = {}
+        for site in sites.values():
+            try:
+                await write(child_id, site)
+            except Exception as err:  # noqa: BLE001 - reported with the others
+                failed[site] = str(err)[:200]
+            else:
+                done.append(site)
+        if done:
+            await self.async_request_refresh()
+        if failed:
+            raise HomeAssistantError(
+                f"{service}: {len(failed)} of {len(done) + len(failed)} site(s) failed. "
+                f"Done: {', '.join(done) or 'none'}. Failed: "
+                + "; ".join(f"{site} ({error})" for site, error in failed.items())
+            )
+        return {"done": done, "failed": []}
 
-    async def async_allow_website(self, child_id: str, website: str) -> None:
+    async def async_block_website(
+        self, child_id: str, website: str | list[str]
+    ) -> dict[str, list[str]]:
+        return await self._async_change_websites("block_website", child_id, website)
+
+    async def async_remove_website(
+        self, child_id: str, website: str | list[str]
+    ) -> dict[str, list[str]]:
+        return await self._async_change_websites("remove_website", child_id, website)
+
+    async def async_allow_website(
+        self, child_id: str, website: str | list[str]
+    ) -> dict[str, list[str]]:
+        return await self._async_change_websites("allow_website", child_id, website)
+
+    async def async_get_sites(self, account_id: str) -> dict[str, Any]:
+        """The child's blocked and allowed websites as Microsoft stores them."""
         if not self.web_api:
-            raise RuntimeError("Web API not initialized")
-        await self.web_api.allow_website(child_id, website)
-        await self.async_request_refresh()
+            raise HomeAssistantError("Web API not initialized")
+        account_id = str(account_id)
+        try:
+            web = await self.web_api.get_web_restrictions(account_id)
+        except Exception as err:  # noqa: BLE001 - reported as the service error
+            raise HomeAssistantError(
+                f"Could not read the child's websites from Microsoft: {err}"
+            ) from err
+        lists = _stored_site_lists(web)
+        if lists is None:
+            raise HomeAssistantError(
+                "Microsoft's answer has no list of blocked and allowed websites."
+            )
+        return {
+            "account_id": account_id,
+            "blocked": lists[0],
+            "allowed": lists[1],
+            "filter_enabled": _web_enabled(web),
+        }
+
+    def web_filter_enabled(self, account_id: Any) -> bool | None:
+        """Whether the child's web filter (Microsoft Edge) is on; None if unknown."""
+        return _web_enabled((self.account_data(account_id) or {}).get("web_browsing"))
 
     async def async_toggle_web_filter(self, child_id: str, enabled: bool) -> None:
         if not self.web_api:
             raise RuntimeError("Web API not initialized")
         await self.web_api.toggle_web_filter(child_id, enabled)
+        # Show the new state at once; the next read confirms it.
+        account = self.account_data(child_id)
+        if isinstance(account, dict) and isinstance(account.get("web_browsing"), dict):
+            account["web_browsing"] = {**account["web_browsing"], "enabled": bool(enabled)}
+            self.async_update_listeners()
         await self.async_request_refresh()
 
     async def async_set_age_rating(self, child_id: str, age: int) -> None:
@@ -1335,8 +2257,74 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.web_api.set_acquisition_policy(child_id, require_approval)
         await self.async_request_refresh()
 
+    @staticmethod
+    def _windows_usage(data: dict[str, Any], account: dict[str, Any]) -> int | None:
+        """Today's minutes on the child's Windows devices; None without one."""
+        devices = data.get("devices") or {}
+        total: int | None = None
+        for device_id in account.get("devices") or []:
+            device = devices.get(device_id) or {}
+            kind = f"{device.get('os_name') or ''} {device.get('device_class') or ''}".lower()
+            if "windows" in kind and "xbox" not in kind:
+                total = (total or 0) + int(device.get("today_time_used") or 0)
+        return total
+
+    def platform_status(
+        self, account_id: Any, platform: str, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Whether ``platform`` (Windows or Xbox) is allowed now, and for how long.
+
+        Only reads what the last update holds (see
+        screen_time.platform_allowance). The Xbox uses its own schedule, the
+        Xbox play time and the override in the Xbox policy; Windows uses the
+        Windows schedule and the time of the child's Windows devices. A lock
+        listed in ``blocked_platforms`` counts for both.
+        """
+        data = self.data or {}
+        account = (data.get("accounts") or {}).get(account_id) or {}
+        if platform.lower() == "xbox":
+            policy = account.get("xbox_screentime_policy")
+            used = account.get("xbox_today_usage")
+            current = xbox_policy_override(account.get("xbox_policy"))
+        else:
+            policy = account.get("screentime_policy")
+            used = self._windows_usage(data, account)
+            extra_until = parse_utc((account.get("extra_time") or {}).get("Windows"))
+            current = make_override(ALLOW_UNTIL, extra_until) if extra_until else None
+        if platform in (account.get("blocked_platforms") or []) and (
+            current is None or current.get("type") != BLOCK_UNTIL
+        ):
+            until = self._platform_override_until.get((str(account_id), platform.lower()))
+            current = make_override(BLOCK_UNTIL, until)
+        status = platform_allowance(
+            policy if isinstance(policy, dict) else None,
+            used if isinstance(used, int) else None,
+            now or dt_util.now(),
+            current,
+        )
+        if status["allowed"] and not self.platform_lock_known(account_id, platform):
+            # The schedule allows it, but a lock may be in force that could not
+            # be read: unknown, never "allowed". A "not allowed" stands.
+            status = {
+                **status, "allowed": None, "remaining_minutes": None,
+                "reason": REASON_UNKNOWN,
+            }
+        return status
+
+    def platform_lock_known(self, account_id: Any, platform: str) -> bool:
+        """Whether the last update read the Windows/Mobile locks of a child.
+
+        False while no overrides document has been read for the child (see
+        _pyfamilysafety_compat.locks_unknown). The Xbox lock is judged from
+        the Xbox policy, not from these overrides: always True for it here.
+        """
+        if platform.lower() == "xbox":
+            return True
+        account = ((self.data or {}).get("accounts") or {}).get(account_id) or {}
+        return account.get("lock_state_known", True) is not False
+
     def is_account_locked(self, account_id: str) -> bool | None:
-        account = (self.data or {}).get("accounts", {}).get(account_id)
+        account = self.account_data(account_id)
         if not account:
             return None
         policy = account.get("screentime_policy")
@@ -1416,6 +2404,14 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # A restore point is only worth something if `_saved_week` can read
         # it back; otherwise the unlock would refuse and the child stay at 0.
         saved_ok = self._saved_week(self._saved_screentime.get(key) or {}) is not None
+        if saved_ok:
+            # The schedule still in place is the one written by the operation
+            # that saved this point (a lock's zeros, a "limits off" 24 h week,
+            # or a day edited since): only the saved one is the child's real
+            # schedule, so it is kept and only the operation is noted.
+            self._saved_screentime[key][SAVED_BY] = _saved_by(operation)
+            await self._async_save_screentime()
+            return
         if current_policy:
             if self._has_nonzero_allowance(current_policy):
                 if self._saved_week(current_policy) is None:
@@ -1424,7 +2420,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "has a day this integration cannot read back, so it could not "
                         "be restored afterwards."
                     )
-                self._saved_screentime[key] = current_policy
+                self._saved_screentime[key] = {**current_policy, SAVED_BY: _saved_by(operation)}
                 # A new restore point supersedes any earlier release.
                 self._released_screentime.discard(key)
                 await self._async_save_screentime()
@@ -1489,7 +2485,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         written while it is off would show as applied and do nothing; a
         restore puts the flag back as it was before the lock.
         """
-        account = (self.data or {}).get("accounts", {}).get(account_id) or {}
+        account = self.account_data(account_id) or {}
         policy = account.get("screentime_policy")
         current = policy.get("isEnabled") if isinstance(policy, dict) else None
         if current is enabled or self.web_api is None:
@@ -1588,7 +2584,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if locked:
             # All days at 0 → fully locked, which is still "limits enabled".
             return True
-        account = (self.data or {}).get("accounts", {}).get(account_id)
+        account = self.account_data(account_id)
         policy = (account or {}).get("screentime_policy")
         if not isinstance(policy, dict):
             return None
@@ -1616,12 +2612,16 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     mobile_ok = True
                 except Exception as err:  # noqa: BLE001 - fall back to the web path
                     _LOGGER.warning("Mobile schedule on/off failed, trying web: %s", err)
-            has_saved = self._policy_key(account_id) in self._saved_screentime
+            saved = self._saved_screentime.get(self._policy_key(account_id))
+            has_saved = saved is not None
             if enabled:
-                # The flag is on; a restore point left by the web fallback
-                # (or a lock) is restored too. Without one, the flag alone
-                # was the whole job.
-                if has_saved:
+                # The flag is on; a restore point left by the web fallback is
+                # restored too. One held by a lock is not: turning limits on
+                # must not unlock the child (only unlock_account does).
+                if has_saved and saved.get(SAVED_BY) == "lock":
+                    if not mobile_ok:
+                        await self._set_schedule_flag(account_id, True)
+                elif has_saved:
                     await self._restore_saved(
                         account_id, "re-enable screen time limits for", enabled=True
                     )
@@ -1739,47 +2739,85 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "last_update_success": self.last_update_success,
         }
 
-    async def _fetch_web_api_data(self, account_id: str) -> dict[str, Any]:
+    async def _async_fetch_web_reads(self, account_id: str) -> dict[str, Any]:
+        """Read one child's web data. No notification, no reauth, no Xbox.
+
+        The side effects those reads used to carry now live in
+        _async_apply_web_session_state(), which the caller runs serially after
+        this returns: the reads may be gathered across children, the side
+        effects may not.
+        """
         result: dict[str, Any] = {
             "web_browsing": None,
             "screentime_policy": None,
+            # Set before the try so it is always present: the caller hands it to
+            # _async_apply_web_session_state(), whose final session check must
+            # run even when the screen-time read raises below.
+            "web_session_expired": False,
         }
         if not self.web_api:
             return result
-        try:
-            result["web_browsing"] = await self.web_api.get_web_browsing_settings(account_id)
-        except Exception as err:
-            _LOGGER.debug("Could not fetch web browsing settings: %r", err)
-        try:
-            # ContentRestrictions is still an established pyfamilysafety 1.1.2
-            # mobile endpoint. Fetch it separately so age-rating and
-            # acquisition-policy state are visible instead of exposing write-only
-            # services with no readback. Failure stays non-fatal because Microsoft
-            # can gate individual private endpoints independently.
-            result["content_settings"] = await self.web_api.get_content_settings(account_id)
-        except Exception as err:
-            _LOGGER.debug("Could not fetch content settings: %r", err)
-        try:
-            result["app_limits_enabled"] = await self.web_api.get_app_limits_enabled(
-                account_id
-            )
-        except Exception as err:
-            _LOGGER.debug("Could not fetch the app limits switch: %r", err)
+        # These endpoints are independent: run them together instead of one
+        # after the other (#100). A failure stays non-fatal because Microsoft
+        # can gate individual private endpoints independently.
+        reads = [
+            ("web_browsing", "web browsing settings",
+             self.web_api.get_web_browsing_settings(account_id)),
+            ("content_settings", "content settings",
+             self.web_api.get_content_settings(account_id)),
+            ("app_limits_enabled", "the app limits switch",
+             self.web_api.get_app_limits_enabled(account_id)),
+            ("screentime_policy", "screen time policy",
+             self._fetch_screentime_policy(account_id)),
+        ]
         if time.monotonic() >= self._web_activity_next.get(account_id, 0.0):
             self._web_activity_next[account_id] = time.monotonic() + 1800
-            try:
-                result["web_activity"] = await self.web_api.get_web_activity(account_id)
-            except Exception as err:
-                _LOGGER.debug("Could not fetch web activity: %r", err)
-        try:
-            screentime = await self._fetch_screentime_policy(account_id)
-            expired = (
+            reads.append(
+                ("web_activity", "web activity", self.web_api.get_web_activity(account_id))
+            )
+        values = await asyncio.gather(*(r[2] for r in reads), return_exceptions=True)
+        for (key, label, _), value in zip(reads, values):
+            if isinstance(value, asyncio.CancelledError):
+                raise value
+            if isinstance(value, Exception):
+                _LOGGER.debug("Could not fetch %s: %r", label, value)
+            else:
+                result[key] = value
+        if not isinstance(values[3], Exception):
+            # Judged only after a schedule read that did not raise, as before.
+            result["web_session_expired"] = (
                 False
                 if self._mobile_only
                 else self.web_api.web_session_state == "expired"
                 if self._native_web_auth
                 else self._addon_client.last_error_code == "LOGIN_REDIRECT"
             )
+        return result
+
+    async def _async_fetch_xbox_schedule(self, account_id: str) -> dict | None:
+        """Read the child's Xbox schedule from the same Family web payload."""
+        try:
+            return await self.web_api.get_mobile_xbox_screentime_policy(account_id)
+        except Exception as err:
+            _LOGGER.debug("Could not fetch the Xbox schedule: %r", err)
+            return None
+
+    async def _async_apply_web_session_state(
+        self, account_id: str, screentime: dict | None, expired: bool
+    ) -> None:
+        """Raise or dismiss the reauthentication prompt after one child's reads.
+
+        Kept out of _async_fetch_web_reads() so the per-child reads can be
+        gathered: these calls have side effects (persistent notification,
+        reauth flow) and two children must never run them at the same time.
+        The caller runs this serially, in account order, right after that
+        child's reads.
+        """
+        if self.web_api is None:
+            # Today's read path returns before this block when there is no web
+            # client, so there is no session state to act on either.
+            return
+        try:
             if screentime is None and expired:
                 await self._create_auth_notification()
                 if self._native_web_auth:
@@ -1792,44 +2830,40 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # while the mobile schedule still answers; dismissing here would
                 # recreate the notification on every poll.
                 await self._dismiss_auth_notification()
-            result["screentime_policy"] = screentime
         except Exception as err:
-            _LOGGER.debug("Could not fetch screen time policy: %r", err)
+            # A failing notification service must not abort the poll: this used
+            # to be caught by the caller's "screen time policy" try/except.
+            _LOGGER.debug("Could not update the reauthentication prompt: %r", err)
 
         # Only an actual browser-login redirect or an independently expired
         # account session proves that reauthentication is required.  A private
         # Family API 401 can also be caused by a stale/wrong Family SPA
         # request-verification token, so do not create a reauth loop while the
-        # /account session probe is still authenticated.
-        if (
-            self._native_web_auth
-            and (
-                self.web_api.last_web_error_code == "LOGIN_REDIRECT"
-                or self.web_api.web_session_state == "expired"
-            )
-            and self._web_session_needed
-        ):
-            await self._create_auth_notification()
-            self._request_reauth("web_session_expired")
-        elif (
-            self._native_web_auth
-            and self.web_api.last_web_error_code == "AUTH_ERROR"
-            and self.web_api.web_session_state == "authenticated"
-        ):
-            _LOGGER.warning(
-                "Microsoft Family private web API rejected a request while the "
-                "Microsoft account session is authenticated; keeping reauth disabled "
-                "and treating this as Family API context/authentication failure"
-            )
-        if self._mobile_only:
-            return result
+        # /account session probe is still authenticated.  This check runs even
+        # when the block above failed.
         try:
-            result["xbox_screentime_policy"] = (
-                await self.web_api.get_mobile_xbox_screentime_policy(account_id)
-            )
+            if (
+                self._native_web_auth
+                and (
+                    self.web_api.last_web_error_code == "LOGIN_REDIRECT"
+                    or self.web_api.web_session_state == "expired"
+                )
+                and self._web_session_needed
+            ):
+                await self._create_auth_notification()
+                self._request_reauth("web_session_expired")
+            elif (
+                self._native_web_auth
+                and self.web_api.last_web_error_code == "AUTH_ERROR"
+                and self.web_api.web_session_state == "authenticated"
+            ):
+                _LOGGER.warning(
+                    "Microsoft Family private web API rejected a request while the "
+                    "Microsoft account session is authenticated; keeping reauth disabled "
+                    "and treating this as Family API context/authentication failure"
+                )
         except Exception as err:
-            _LOGGER.debug("Could not fetch the Xbox schedule: %r", err)
-        return result
+            _LOGGER.debug("Could not update the reauthentication prompt: %r", err)
 
     def _request_reauth(self, reason: str) -> None:
         """Ask Home Assistant to start a linked reauthentication flow.
@@ -1843,7 +2877,10 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Microsoft Family Safety authentication requires renewal (%s)", reason
             )
         self._reauth_requested = True
-        self._reauth_reason = reason
+        # A reauth the user asked for stays "manual": a later automatic reason
+        # would otherwise let _async_withdraw_unneeded_reauth close it.
+        if self._reauth_reason != "manual":
+            self._reauth_reason = reason
         self.entry.async_start_reauth(self.hass, data={"reason": reason})
 
     async def async_request_reauth(self) -> None:
@@ -1857,10 +2894,13 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         Raised while the web session was still needed, e.g. before the mobile
         schedule API first answered or before the Xbox Family Settings sign-in
-        was linked. A request the user asked for (the service) is kept, and so
-        is a sign-in flow already under way: only flows still on their first
-        step are closed.
+        was linked. A request the user asked for (the service) is kept while
+        its sign-in flow is open, and so is a sign-in flow already under way:
+        only flows still on their first step are closed.
         """
+        if self._reauth_requested and self._reauth_reason == "manual":
+            await self._async_withdraw_abandoned_manual_reauth()
+            return
         if (
             not self._reauth_requested
             or self._reauth_reason not in _AUTOMATIC_WEB_REAUTH
@@ -1885,6 +2925,29 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.hass.config_entries.flow.async_abort(flow["flow_id"])
         except Exception as err:  # noqa: BLE001 - the card can still be ignored
             _LOGGER.debug("Could not close the reauth flow: %r", err)
+
+    async def _async_withdraw_abandoned_manual_reauth(self) -> None:
+        """Clear a ``request_reauth`` once its sign-in flow is gone.
+
+        Nothing else clears it while the web session is not checked (an entry
+        without Xbox runs on the mobile token only), so a sign-in aborted or
+        ignored left the flag and the notification up for good. An automatic
+        reason still in force raises its own request again on the next poll.
+        """
+        try:
+            if self.hass.config_entries.flow.async_progress_by_handler(
+                DOMAIN,
+                include_uninitialized=True,
+                match_context={"source": SOURCE_REAUTH, "entry_id": self.entry.entry_id},
+            ):
+                return
+        except Exception as err:  # noqa: BLE001 - keep the request when unsure
+            _LOGGER.debug("Could not list the reauth flows: %r", err)
+            return
+        _LOGGER.info("The requested sign-in was closed; withdrawing the reauthentication request")
+        self._reauth_requested = False
+        self._reauth_reason = None
+        await self._dismiss_auth_notification()
 
     @property
     def _family_context_dead_end(self) -> bool:
@@ -1982,7 +3045,8 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         today = dt_util.now().date().isoformat()
         raw_ms = int(account.today_screentime_usage or 0)
         raw_minutes = _ms_to_minutes(raw_ms)
-        polled_at = dt_util.now().isoformat()
+        now = dt_util.now()
+        polled_at = now.isoformat()
 
         # Expose Microsoft's current aggregate directly.  Do not clamp the
         # value to a locally remembered maximum: Home Assistant's recorder and
@@ -2002,6 +3066,11 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "account_balance": account.account_balance,
             "account_currency": account.account_currency,
             "blocked_platforms": self._merge_blocked_platforms(account),
+            "extra_time": self._merge_extra_time(account),
+            # False while no overrides document has been read for this member:
+            # blocked_platforms is then a stand-in and the Windows/Mobile
+            # locks are unknown, not "unlocked" (the Xbox has xbox_lock_known).
+            "lock_state_known": not locks_unknown(account),
             # Endpoints Microsoft could not resolve for this member on the
             # last poll (see _pyfamilysafety_compat._patch_account_roster_tolerance).
             "roster_errors": dict(getattr(account, "roster_errors", None) or {}),
@@ -2013,6 +3082,9 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "blocked": app.blocked,
                     "icon": app.icon,
                     "usage_minutes": round(app.usage, 1) if app.usage else 0,
+                    # From the activity report this poll already read (each
+                    # entry carries the app policy): no extra Microsoft call.
+                    **app_limit_today(getattr(app, "policy", None), now),
                 }
                 for app in account.applications
             ],
@@ -2034,7 +3106,8 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     async def _async_update_data(self) -> dict[str, Any]:
-        if self.api is None:
+        created = self.api is None
+        if created:
             await self._async_setup_api()
         await self._async_load_web_cookies()
         assert self.api is not None
@@ -2080,15 +3153,33 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ):
                 await self._async_warm_family_context_for_xbox()
             await self._async_try_silent_xbox_link()
-            await self.api.update()
+            # create() already refreshed every account through
+            # Account.from_dict() -> Account.update(); calling update() again
+            # here repeats the same five per-child requests (#100).
+            if not created:
+                await self.api.update()
             if not getattr(self.api, "accounts", None):
                 self.api.accounts = []
             accounts_data: dict[str, Any] = {}
             devices_data: dict[str, Any] = {}
             new_accounts: dict[str, Account] = {}
             new_devices: dict[str, Device] = {}
-            for account in self.api.accounts:
-                account_id, account_data = self._transform_account_data(account)
+
+            async def apply_session(account_id: str, web_data: dict[str, Any]) -> None:
+                """Run this child's session side effects, consuming the flag."""
+                await self._async_apply_web_session_state(
+                    account_id,
+                    web_data.get("screentime_policy"),
+                    web_data.pop("web_session_expired", False),
+                )
+
+            async def record_child(
+                account: Account,
+                account_id: str,
+                account_data: dict[str, Any],
+                web_data: dict[str, Any],
+            ) -> None:
+                """Merge one child's web data, then read its Xbox figures."""
                 accounts_data[account_id] = account_data
                 new_accounts[account_id] = account
                 for device in account.devices:
@@ -2096,7 +3187,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     devices_data[device_id] = device_data
                     accounts_data[account_id]["devices"].append(device_id)
                     new_devices[device_id] = device
-                web_data = await self._fetch_web_api_data(account_id)
                 # A transient failure of one private web endpoint must not turn
                 # an otherwise healthy entity into `unknown` for the next poll.
                 # Keep the previous successful value in memory until Microsoft
@@ -2180,6 +3270,44 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 accounts_data[account_id]["xbox_policy"] = (
                     xbox_policy if xbox_policy is not None else previous.get("xbox_policy")
                 )
+
+            transformed = [
+                (account, *self._transform_account_data(account))
+                for account in self.api.accounts
+            ]
+            if self._mobile_only:
+                # Mobile-only entries have no web session at all: no cookies
+                # are loaded and a web request returns NO_WEB_SESSION before it
+                # is sent, so the per-child reads cannot race the session state
+                # and can run together. One child used to wait ~5 s for the
+                # previous one (#100).
+                web_results = await asyncio.gather(
+                    *(
+                        self._async_fetch_web_reads(account_id)
+                        for _, account_id, _ in transformed
+                    )
+                )
+                for (account, account_id, account_data), web_data in zip(
+                    transformed, web_results
+                ):
+                    await apply_session(account_id, web_data)
+                    await record_child(account, account_id, account_data, web_data)
+            else:
+                # One child at a time, in the original order: reads, session
+                # side effects, Xbox schedule, merge. Gathering these would let
+                # the next child's requests overwrite the shared session state
+                # (web_session_state / last_web_error_code, set by every
+                # _web_request) before this child's session check reads it, and
+                # _warm_family_context() has no lock. A later child succeeding
+                # after an earlier child's LOGIN_REDIRECT would then drop that
+                # child's reauth for the poll.
+                for account, account_id, account_data in transformed:
+                    web_data = await self._async_fetch_web_reads(account_id)
+                    await apply_session(account_id, web_data)
+                    web_data["xbox_screentime_policy"] = (
+                        await self._async_fetch_xbox_schedule(account_id)
+                    )
+                    await record_child(account, account_id, account_data, web_data)
             await self._async_rewarm_dropped_family_context()
             await self._async_track_family_context()
             await self._async_withdraw_unneeded_reauth()

@@ -2,6 +2,7 @@
 
 [![GitHub Release][releases-shield]][releases]
 [![Marketplace][marketplace-shield]][marketplace]
+[![Downloads][downloads-shield]][releases]
 [![License][license-shield]][license]
 [![Buy Me A Beer](https://img.shields.io/badge/Buy%20me%20a%20beer-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/noiwid)
 
@@ -51,7 +52,7 @@ This **breaks dashboards, automations, scripts and templates** that reference th
    ```bash
    grep -rn "switch\.<name>_lock\|number\.<name>_.*_limit\|time\.<name>_" config/
    ```
-   Don't forget **dashboard YAML**, **automations**, **scripts**, **scenes** and **template sensors**. The example dashboard in [`examples/dashboard.yaml`](examples/dashboard.yaml) already uses the prefixed IDs.
+   Don't forget **dashboard YAML**, **automations**, **scripts**, **scenes** and **template sensors**.
 
 > Note the device-name prefix is not identical across platforms: sensors, numbers and time entities are prefixed with *first name + surname*, while switches and buttons are prefixed with the *first name only*.
 
@@ -125,12 +126,14 @@ Legacy and native mode are mutually exclusive per config entry; there is no auto
 | **Native authentication** | Sign in to Microsoft directly from Home Assistant — no add-on, no container, no copy-pasted redirect URL |
 | **Account Lock** | Lock/unlock a child's entire account with a single switch |
 | **Screen time monitoring** | Track daily usage per child and per device |
+| **Allowed now / time left** | See per child and platform (Windows, Xbox) whether it may be used right now, the minutes left today, and when downtime starts and ends |
 | **Screen time policies** | Adjust daily allowances and allowed time intervals per day — directly from the UI |
-| **App management** | Block/unblock apps, set per-app time limits and windows |
-| **Web filtering** | Block/unblock domains, toggle content filtering, set PEGI age ratings |
+| **App management** | Block/unblock apps, set per-app time limits and windows, pause apps and resume them with their limits intact |
+| **Web filtering** | Block/unblock domains (one or several per call), read the blocked and allowed lists, toggle content filtering (action or switch), set PEGI age ratings |
 | **Purchase controls** | Enable/disable ask-to-buy via service call |
 | **Request handling** | Approve or deny pending screen time requests from HA |
 | **Connection diagnostics** | A dedicated sensor reports whether the mobile API and the web session are healthy |
+| **Dashboard cards** | A per-child card with sheets for every setting, and screen time cards shared with Google Family Link, served by the integration ([details](#dashboard-cards)) |
 | **Optimistic updates** | UI values update instantly when changing limits or intervals (reverts on failure) |
 
 ---
@@ -182,6 +185,7 @@ Legacy and native mode are mutually exclusive per config entry; there is no auto
 | Monitored platforms | Windows / Xbox / Mobile | Windows | One lock switch per platform. Xbox also decides whether the web session is used, see [below](#xbox-and-the-web-session) |
 | Users allowed to control Microsoft Family Safety | list of Home Assistant users | *(empty: everybody)* | See [Who can control the integration](#who-can-control-the-integration) |
 | Allow insecure local HTTP authentication (testing only) | on / off | off | See below |
+| Link the Xbox Family Settings sign-in | on / off | off | Only with Xbox ticked; for when the Connection sensor shows `xbox_family: not_linked`. Opens a Microsoft sign-in through the same temporary proxy as the setup, which picks up the result itself: sign in, close the window, done. A passkey does not work through the proxy (it is tied to Microsoft's address), here or in the main sign-in: choose *Sign in another way*. Without an HTTPS URL (or the local HTTP option below), or if the sign-in does not finish within 10 minutes, you paste the address of the blank page Microsoft ends on instead |
 
 #### Who can control the integration
 
@@ -197,7 +201,7 @@ Give the child a **non-administrator** account and tick the parents: an administ
 
 #### Xbox and the web session
 
-Xbox play time and the Xbox lock are the only features that still need the Microsoft **web session**, which some accounts must renew with an interactive sign-in every 24 hours ([#52](https://github.com/noiwid/HAFamilySafety/issues/52)). Everything else, Xbox daily limits included, runs on the mobile token.
+Xbox play time and the Xbox lock are the only features that still need the Microsoft **web session**, which some accounts must renew with an interactive sign-in every 24 hours ([#52](https://github.com/noiwid/HAFamilySafety/issues/52)). Everything else runs on the mobile token, except the Xbox schedule (daily limits, allowed hours and its on/off switch), which is written through the Xbox Family Settings sign-in only.
 
 - **Xbox ticked** among the monitored platforms: the sign-in captures both the web session and the mobile token, and the Xbox entities are created. Installs made before 2.0.22 keep this behaviour (the options show Xbox ticked) until you untick it.
 - **Xbox unticked** (the default for new installs): the integration runs on the mobile token only. The sign-in is the short one of the Family Safety app, no browser cookies are stored, the connection sensor no longer reports `degraded` for a missing web session, and no Xbox entities are created (Xbox lock, Xbox schedule switch, Xbox daily limits).
@@ -268,8 +272,9 @@ For one child with no per-app switches, an account with Windows monitoring enabl
 
 | Platform | Count | What |
 |----------|-------|------|
-| `sensor` | 7 – 8 | Screen Time, Account Info, Applications, Pending Requests, Web Filter, Websites Visited, Screen Time Policy (+ Balance when the account exposes one) |
-| `switch` | 4 + platforms + apps | Account Lock, Screen Time Limits, Xbox Screen Time Limits, App Limits, one Platform Lock per monitored platform, one per application |
+| `sensor` | 8 – 11 | Screen Time, Account Info, Applications, Pending Requests, Web Filter, Websites Visited, Screen Time Policy, Windows Time Remaining (+ Balance when the account exposes one, + Xbox Screen Time and Xbox Time Remaining with Xbox data) |
+| `binary_sensor` | 2 (+2 Xbox) | Windows Allowed Now, Windows Downtime Active, plus the same two for the Xbox once its schedule is read |
+| `switch` | 5 + platforms + apps | Account Lock, Screen Time Limits, Xbox Screen Time Limits, App Limits, Web Filtering, one Platform Lock per monitored platform, one per application |
 | `button` | 2 | Approve Request, Deny Request |
 | `number` | 7 (+7 Xbox) | one daily limit per day, plus one Xbox daily limit per day once the Xbox schedule is on |
 | `time` | 14 | 7 start + 7 end |
@@ -284,12 +289,36 @@ A typical single-child setup with a full app list lands around 85-90 entities.
 |--------|-----------|-------|----------------|
 | Screen Time | `sensor.{prefix}_screen_time` | Minutes used today | `formatted_time`, `hours`, `minutes`, `average_screentime`, `date`, `raw_microsoft_minutes`, `last_api_poll`, `update_interval_seconds` |
 | Account Info | `sensor.{prefix}_account_info` | Full name | `user_id`, `first_name`, `surname`, `profile_picture`, `device_count` |
-| Applications | `sensor.{prefix}_applications` | App count | `blocked_count`, `applications` |
+| Applications | `sensor.{prefix}_applications` | App count | `blocked_count`, `applications` (each app: `app_id`, `app_name`, `blocked`, `icon`, `usage_minutes`, plus today's `limit_minutes`, null without a limit, `limit_start` / `limit_end` as "HH:MM" when the limit has an allowed window, and `limit_enabled`; not recorded in history), `paused_apps` (apps paused by `pause_app`: `app_id`, `app_name`, `paused`: `ours` while still blocked, `parent` once someone unblocked them) |
 | Balance | `sensor.{prefix}_balance` | Account balance | *(monetary sensor, only if available)* |
 | Pending Requests | `sensor.{prefix}_pending_requests` | Request count | `requests` |
 | Web Filter | `sensor.{prefix}_web_filter` | enabled / disabled / unknown | `blockedSites`, `allowedSites`, `contentRatingAge`, `content_settings`, `max_age_rating`, `acquisition_policy` |
-| Websites Visited | `sensor.{prefix}_websites_visited` | Visits in Edge over the last 7 days | `report_available`, `site_count`, `blocked_count`, `sites` (50 most visited: `domain`, `visits`, `last_visit`, `blocked`), `searches` (50 latest Bing searches). Read every 30 min; `report_available: false` when Microsoft has no Edge data for the child. `sites` and `searches` are not stored in the history database |
-| Screen Time Policy | `sensor.{prefix}_screen_time_policy` | enabled / disabled / unknown | `monday_allowance` … `sunday_allowance`, `*_allowed_intervals`, `daily_restrictions` |
+| Websites Visited | `sensor.{prefix}_websites_visited` | Visits in Edge over the last 7 days | `report_available`, `site_count`, `blocked_count`, `sites` (50 most visited: `domain`, `visits`, `last_visit`, `blocked`), `searches` (50 latest search terms, one row per term: `search`, `visits`, `date`, `site`; times in UTC with an offset), `blocked_sites` (blocked attempts by URL, latest first, up to 50: `url`, `visits`, `last_visit`, `domain`). Read every 30 min; `report_available: false` when Microsoft has no Edge data for the child. `sites`, `searches` and `blocked_sites` are not stored in the history database |
+| Screen Time Policy | `sensor.{prefix}_screen_time_policy` | enabled / disabled / unknown | `monday_allowance` … `sunday_allowance`, `*_allowed_intervals`, `daily_restrictions`; with the Xbox Family Settings sign-in linked, also `xbox_monday_allowed_intervals` … `xbox_sunday_allowed_intervals` (the Xbox allowed hours, e.g. `[{begin: "07:00", end: "22:00"}]`) |
+| Windows Time Remaining | `sensor.{prefix}_windows_time_remaining` | Minutes the child may still use Windows today | `allowed_now`, `reason`, `allowance_minutes`, `used_minutes`, `limits_enabled`, `allowed_ranges`. Same rules as Allowed Now below |
+| Xbox Screen Time | `sensor.{prefix}_xbox_screen_time` | Minutes of Xbox play today | Created with the Xbox features on, once Xbox data was read |
+| Xbox Time Remaining | `sensor.{prefix}_xbox_time_remaining` | Minutes the child may still play on the Xbox today | As Windows Time Remaining, on the Xbox schedule, Xbox play time and Xbox lock or extra time |
+
+### Binary Sensors — Per Child Account and Platform
+
+One of each for Windows, and for the Xbox once its schedule has been read. They only use what the integration already polls (schedule, today's usage, locks and extra time) and are re-evaluated every minute, since allowed hours move with the clock between updates.
+
+| Entity | Entity ID | State | Key Attributes |
+|--------|-----------|-------|----------------|
+| Allowed Now | `binary_sensor.{prefix}_{platform}_allowed_now` | ON while the platform may be used now | `reason`, `allowance_minutes`, `used_minutes`, `in_allowed_hours`, `override`, `override_until`. The minutes left are on Time Remaining only, so this entity writes a state when something other than the clock changes |
+| Downtime Active | `binary_sensor.{prefix}_{platform}_downtime_active` | ON outside today's allowed hours | `downtime_start`, `downtime_end` (the current downtime, or the next one, local ISO times) |
+
+**How Allowed Now and Time Remaining decide**, in this order:
+
+1. A lock in force (`reason: locked`) → off, 0 minutes left. Extra time granted (`extra_time`) → on until it ends.
+2. Limits turned off for the platform (`no_limits`) → on, counting down to midnight.
+3. Outside today's allowed hours (`outside_allowed_hours`) → off, 0 minutes.
+4. Today's allowance used up (`allowance_used`) → off, 0 minutes. Otherwise on (`within_limits`), with the smaller of the allowance left and the time to the end of the current allowed window.
+
+Windows uses the Windows schedule and the minutes of the child's Windows devices; the Xbox uses the Xbox schedule, Xbox play time and the lock or extra time in the Xbox policy. The state is `unknown` (`reason: unknown`) while the schedule or today's usage has not been read, for example for a child without a Windows device, and for Windows while the child's lock state has not been read yet when the schedule alone would allow it. `used_minutes` (and `allowed_ranges` on Time Remaining) are not stored in the history database.
+
+- All the time logic (allowed hours, today's allowance, midnight) uses Home Assistant's time zone, not the child's device's.
+- Extra time counts on both platforms: on Windows it is read from Microsoft's device-limits overrides (`AllowUntil`), on the Xbox from the Xbox policy. While it runs, `reason` is `extra_time`, and Windows Time Remaining gives `extra_time_until`.
 
 ### Sensors — Per Physical Device
 
@@ -312,10 +341,11 @@ A typical single-child setup with a full app list lands around 85-90 entities.
 |--------|-----------|----------|
 | **Account Lock** | `switch.{prefix}_lock` | **ON = account locked** (all screen time set to 0). Saves quotas before locking, restores on unlock. Persists across restarts. Attribute `has_saved_policy` shows whether a restore point exists. |
 | **Screen Time Limits** | `switch.{prefix}_screen_time_limits` | OFF = the Windows schedule is turned off, every day kept as it is. ON = turned back on. Same switch as in the Family Safety app (before 2.0.20 it rewrote every day to 24 h). |
-| Xbox Screen Time Limits | `switch.{prefix}_xbox_screen_time_limits` | Turns the child's separate Xbox schedule on or off (the days are kept). Once it is on, seven `number.{prefix}_xbox_{day}_limit` entities set the daily Xbox allowance the console enforces. Not created without Xbox among the monitored platforms. |
+| Xbox Screen Time Limits | `switch.{prefix}_xbox_screen_time_limits` | Turns the child's separate Xbox schedule on or off (the days are kept). Once it is on, seven `number.{prefix}_xbox_{day}_limit` entities set the daily Xbox allowance the console enforces; with the Xbox Family Settings sign-in linked, each also shows that day's Xbox allowed hours in its `allowed_intervals` attribute. The switch and the limits write through the Xbox Family Settings sign-in only: without it linked (or when the child cannot be matched) the change fails and nothing is written, as for the [services below](#xbox-daily-limit-and-allowed-hours). Not created without Xbox among the monitored platforms. |
 | App Limits | `switch.{prefix}_app_limits` | The "App, feature, and game limits" toggle above the app list. While it is OFF, the per-app time limits are kept but not enforced. |
+| Web Filtering | `switch.{prefix}_web_filtering` | ON = Microsoft filters inappropriate websites and searches in Microsoft Edge, and the blocked and allowed lists apply. Same write as the `toggle_web_filter` action. |
 | App Block | `switch.{prefix}_app_{appname}` | ON = app blocked. One switch per application. |
-| Platform Lock | `switch.{prefix}_{platform}_lock` | ON = platform locked. Locks one platform (e.g. Windows) through a Microsoft device override. For Windows the integration tries a web-API time override first, then falls back to the mobile API. Use **Account Lock** to lock every platform at once. |
+| Platform Lock | `switch.{prefix}_{platform}_lock` | ON = platform locked. Locks one platform (e.g. Windows) through a Microsoft device override: the mobile API for Windows and Mobile, the Xbox Family Settings sign-in (else the web session) for the Xbox. Off puts back the lock or extra time that was in force before, as `unlock_platform` does. Use **Account Lock** to lock every platform at once. |
 
 ### Buttons — Per Child Account
 
@@ -330,7 +360,7 @@ A typical single-child setup with a full app list lands around 85-90 entities.
 |--------|-----------|-------|------|
 | Daily Limit | `number.{prefix}_{day}_limit` | 0 – 1440 minutes | 15 min |
 
-One entity per day of the week (Sunday through Saturday). Adjustable directly from the UI with **optimistic updates** — values reflect immediately.
+One entity per day of the week (Sunday through Saturday). Adjustable directly from the UI with **optimistic updates** — values reflect immediately. A whole-day allowance, which Microsoft sends as `1.00:00:00`, reads as 1440 (earlier versions read it as 0).
 
 ### Time Entities — Per Child Account (14 per child)
 
@@ -347,7 +377,18 @@ One start/end pair per day of the week, editable from the UI with optimistic upd
 
 ## Services
 
-The integration exposes **18 services**, split between the pyfamilysafety library and the web API, plus one to start the sign-in flow on demand.
+The integration exposes **23 services**, split between the pyfamilysafety library, the web API and the Xbox Family Settings service, plus one to start the sign-in flow on demand.
+
+Every service that acts on one child takes the child either as `account_id` (the Microsoft user ID, shown in the `user_id` attribute of the child's entities) or as `entity_id`: any Microsoft Family Safety entity of that child or of one of its devices. `device_id` works the same way: the child's Microsoft Family Safety device or one of its physical devices. The account is looked up from the entity or device, so automations need no hard-coded ID. Lists are accepted as long as everything in them belongs to the same child. When `account_id` is given, it wins.
+
+These can go under `data:` or under `target:`. A `target:` may name entities and devices only: `area_id`, `floor_id` and `label_id` are refused, since an area can hold several children's devices.
+
+```yaml
+# Same as account_id: "1234567890123456", read from the child's lock switch
+service: microsoft_family_safety.lock_account
+target:
+  entity_id: switch.firstname_lock
+```
 
 ### Account Lock
 
@@ -380,6 +421,56 @@ service: microsoft_family_safety.unlock_platform
 data:
   account_id: "1234567890123456"
   platform: "Windows"
+```
+
+The first `lock_platform` remembers what was in force on that platform: a lock a parent set in the Family Safety app, or extra time. A second `lock_platform` keeps what the first one saved, and it is kept across restarts. `unlock_platform` (or turning the lock switch off) puts it back if it has not run out yet; otherwise, or when nothing was in force, it cancels the lock. On the Xbox, what is in force can only be read with the Xbox Family Settings sign-in linked; without it, unlock cancels.
+
+#### Extra time (Xbox and Windows)
+
+`add_time_bonus` gives a child extra time on the Xbox (`platform: "Xbox"`, the default) or on Windows (`platform: "Windows"`), for some `minutes` (1 to 1440) or `until` a time (at most 24 hours ahead); `cancel_time_bonus` takes it back. Extra time is a window from now: the child may use the platform until it ends, even past the day's limit. It is not added to the day's limit, and a new one replaces the one running.
+
+- **Xbox**: through the Xbox Family Settings service (the same "add time" as the Xbox Family Settings app), so it needs **Xbox** among the monitored platforms and the Xbox Family Settings sign-in linked; otherwise it fails with an error saying so.
+- **Windows**: through the Family Safety mobile API (an `AllowUntil` device-limits override, as when a request for more time is approved). Nothing else is needed.
+- Neither uses the web session.
+- Microsoft keeps **one** override per platform, so extra time replaces a lock. While the platform is locked (by `lock_platform` or by a parent in the app), `add_time_bonus` is refused unless you pass `replace_lock: true`.
+- The extra time is believed only when Microsoft's answer lists it ending when asked; otherwise the action fails. If a lock is still listed afterwards, the action fails and the lock stays.
+- While extra time runs, the platform's lock switch reads off.
+- `cancel_time_bonus` only ever cancels extra time. While the platform is locked it fails without sending anything (the cancel would lift the lock too); with no extra time in force it does nothing.
+- A lock that extra time replaced (`replace_lock: true`) does not come back: after `cancel_time_bonus`, or when the extra time ends, the platform follows its schedule again. Lock it again with `lock_platform` if needed.
+- Both can answer with what they did (`response_variable`): `add_time_bonus` with `{added, until, replaced_lock}`, `cancel_time_bonus` with `{cancelled: true, lock_in_force}` or `{cancelled: false, reason: "no_extra_time"}`.
+
+```yaml
+# 30 minutes of extra time on the Xbox
+service: microsoft_family_safety.add_time_bonus
+data:
+  account_id: "1234567890123456"
+  minutes: 30
+```
+
+```yaml
+# One more hour even though the Xbox is locked: the lock is replaced
+service: microsoft_family_safety.add_time_bonus
+data:
+  account_id: "1234567890123456"
+  minutes: 60
+  replace_lock: true
+response_variable: extra_time
+```
+
+```yaml
+# 15 free minutes on Windows from now
+service: microsoft_family_safety.add_time_bonus
+data:
+  entity_id: switch.firstname_lock
+  platform: Windows
+  minutes: 15
+```
+
+```yaml
+# End the Xbox extra time early (the child as one of its entities)
+service: microsoft_family_safety.cancel_time_bonus
+data:
+  entity_id: switch.firstname_xbox_lock
 ```
 
 ### App Management
@@ -424,6 +515,35 @@ data:
   platform: "windows"
 ```
 
+```yaml
+# Pause Windows or Xbox apps for now (blocks them, keeping their time limit)
+service: microsoft_family_safety.pause_app
+data:
+  account_id: "1234567890123456"
+  apps:
+    - "x:app-id"
+    - "appx:app-id"
+```
+
+```yaml
+# Resume paused apps: puts back the time limit (or none) each had before.
+# Leave out apps to resume every paused app of the child.
+service: microsoft_family_safety.resume_app
+data:
+  account_id: "1234567890123456"
+  apps:
+    - "x:app-id"
+```
+
+`pause_app` first reads each app's policy (from Microsoft's app activity report) and saves it in Home Assistant's storage, so it survives a restart. An app with a time limit is blocked with its limit kept stored; an app without one is blocked like `block_app` does. A second pause of the same app keeps what the first one saved. Apps that are already blocked are skipped and never touched, and an app whose policy cannot be read is not paused, since there would be nothing safe to put back. `resume_app` reads the policy again and writes the saved one back unblocked. An app that someone unblocked in the meantime is reported as `released`, and one whose limit or block a parent changed as `changed_by_parent`; both are left as the parent set them. The app's block switch and `unblock_app` resume a paused app the same way (its limit comes back), and `block_app` on a paused app keeps it paused with its limit stored. `block_app` and `unblock_app` never wipe a Windows or Xbox app's limit either: an app already in the requested state is left as it is, an app with a limit is blocked or unblocked with its limit kept, and an app that cannot be read is not touched. Mobile apps still go through the plain block and unblock, which can lose their limit. Saved states stay until resumed or until the integration entry is removed. Both services answer with what they did, per app, when called with `response_variable`, and fail when every app failed:
+
+```yaml
+# pause_app
+{"account_id": "1234567890123456", "paused": ["x:app-id"], "changed_by_parent": [], "skipped": {"appx:other": "already blocked"}, "failed": {}}
+# resume_app
+{"account_id": "1234567890123456", "resumed": ["x:app-id"], "released": [], "changed_by_parent": [], "skipped": {}, "failed": {}}
+```
+
 ### Screen Time
 
 ```yaml
@@ -446,6 +566,37 @@ data:
   start_minute: 0
   end_hour: 20
   end_minute: 30
+```
+
+#### Xbox daily limit and allowed hours
+
+Both services take an optional `platform`: `Windows` (the default, unchanged behaviour) or `Xbox`. With `Xbox` they write the child's Xbox schedule through the Xbox Family Settings service, the one the console enforces:
+
+- `set_screentime_limit` sets the day's Xbox limit and keeps its allowed hours;
+- `set_screentime_intervals` sets the day's Xbox **allowed hours** (the time window the child may play in, like a bedtime) and keeps its limit. The window lies within one day, on the hour or half hour; `end_hour: 24` means midnight.
+
+Xbox must be among the monitored platforms, the Xbox Family Settings sign-in must be linked and the child must match one child of the Xbox family by first and last name. Otherwise the action fails with a message saying which of these is missing, and nothing is written: the Xbox schedule of the Family Safety mobile API is not used as a fallback, because the console no longer enforces it ([#70](https://github.com/noiwid/HAFamilySafety/issues/70)). The allowed hours only apply while the child's Xbox schedule is on (**Xbox Screen Time Limits** switch).
+
+```yaml
+# Xbox allowed hours on Fridays: 16:00 to 21:30
+action: microsoft_family_safety.set_screentime_intervals
+data:
+  account_id: "1234567890123456"
+  platform: Xbox
+  day_of_week: 5
+  start_hour: 16
+  end_hour: 21
+  end_minute: 30
+```
+
+```yaml
+# Xbox limit on Saturdays: 3 hours
+action: microsoft_family_safety.set_screentime_limit
+data:
+  account_id: "1234567890123456"
+  platform: Xbox
+  day_of_week: 6
+  hours: 3
 ```
 
 ### Request Handling
@@ -492,11 +643,42 @@ data:
 ```
 
 ```yaml
+# Block several websites in one call (also works for allow_website and remove_website)
+service: microsoft_family_safety.block_website
+data:
+  account_id: "1234567890123456"
+  website:
+    - "example.com"
+    - "example.net"
+response_variable: result
+```
+
+Each site is its own request to Microsoft. The same site given twice (`example.com`, `https://example.com`, `EXAMPLE.com`) is sent once, and a list with no site left after blanks are dropped is refused. Every site in the list is tried, also after one fails; if any fails, the call fails with a message naming the sites that were done and the sites that failed (with Microsoft's error), so an automation can retry just those. The response is optional; asked for, a successful call answers the sites done:
+
+```yaml
+{"done": ["example.com", "example.net"], "failed": []}
+```
+
+```yaml
 # Toggle web content filtering
 service: microsoft_family_safety.toggle_web_filter
 data:
   account_id: "1234567890123456"
   enabled: true
+```
+
+```yaml
+# Read the blocked and allowed websites
+service: microsoft_family_safety.get_sites
+data:
+  account_id: "1234567890123456"
+response_variable: sites
+```
+
+`get_sites` answers with `blocked` and `allowed` exactly as Microsoft stores them (absolute URLs, e.g. `https://example.com`), and `filter_enabled`:
+
+```yaml
+{"account_id": "1234567890123456", "blocked": ["https://example.com"], "allowed": ["https://example.org"], "filter_enabled": true}
 ```
 
 ### Content & Purchase Controls
@@ -575,6 +757,25 @@ automation:
             of screen time used today.
 ```
 
+### Warn before time runs out
+
+```yaml
+automation:
+  - alias: "Five minutes of Xbox left"
+    trigger:
+      - platform: numeric_state
+        entity_id: sensor.firstname_xbox_time_remaining
+        below: 6
+    condition:
+      - condition: state
+        entity_id: binary_sensor.firstname_xbox_allowed_now
+        state: "on"
+    action:
+      - action: notify.mobile_app_your_phone
+        data:
+          message: "Five minutes of Xbox left today."
+```
+
 ### Set weekday limits automatically
 
 ```yaml
@@ -614,9 +815,91 @@ automation:
           entity_id: switch.firstname_lock
 ```
 
-### Dashboard card
+### Dashboard cards
 
-A clean per-child panel is available as a [decluttering-card](https://github.com/custom-cards/decluttering-card) template, so you drop one card per child and only change a few variables. It includes:
+The integration ships its own dashboard cards. Nothing to install from the Marketplace and no resource to add: they appear in **Add card** as soon as the integration is loaded. Search for "Family Safety" or "Screen time".
+
+![Example dashboard](https://raw.githubusercontent.com/noiwid/HAFamilySafety/main/examples/dashboard.png)
+
+*Left: the Family Safety card. Right: the two screen time cards (today, then the last 14 days), below a custom Xbox panel.*
+
+| Card | What it shows |
+|------|---------------|
+| `custom:familysafety-card` | Everything about one child, with every action one tap away |
+| `custom:parental-screen-time-card` | Today's screen time of the chosen devices: total, time per device, limit, time left, locks, hourly chart |
+| `custom:parental-screen-time-history-card` | One bar per day over the last days (14 by default) |
+
+#### Family Safety card
+
+```yaml
+type: custom:familysafety-card
+device: <device id of "Firstname Lastname (Family Safety)">
+```
+
+Pick the child's **Firstname Lastname (Family Safety)** device in the card editor; the card finds the child's entities by itself. It shows:
+
+- A header with whether Windows may be used right now, the time left today, and when downtime starts or ends
+- An extra time bar: Reset, +15 / +30 / +60 minutes free from now, and a custom duration (Windows, or the Xbox for a child without a Windows lock)
+- Tiles for the account lock, the Windows lock, the Xbox lock (when the Xbox features are on) and the web settings
+- The pending request, with Approve and Deny
+- The apps: today's use, all installed apps, limited apps and blocked apps, each with an icon for its rule (blocked, paused, limited)
+- The websites visited over 7 days, with **+** to add one or several domains to the allowed or blocked list
+- The weekly limits, Windows and Xbox
+
+Each line opens a sheet whose Save button calls the integration's services directly:
+
+| Sheet | Choices |
+|-------|---------|
+| Application | No limit, limited (minutes per day, optionally within allowed hours), paused (blocked now, its limit comes back on resume), blocked |
+| Website | Always allowed, always blocked, removed from the lists |
+| Web and content | Web filter, age rating, ask to buy (Microsoft does not give its current value: it shows as unknown until you pick one) |
+| Lock | Whole account, Windows or Xbox for a set time, and a row to the extra time sheet |
+| Extra time (timer button, or from the lock sheet) | Duration, Add or Stop, the extra time in force as a pill (Windows) |
+| Day | Daily limit and allowed hours, Windows or Xbox |
+| Settings (gear) | Screen time limits, Xbox limits and app limits switches, Microsoft account link state, renew the Microsoft link, link to the integration options |
+
+<p>
+<img src="https://raw.githubusercontent.com/noiwid/HAFamilySafety/main/examples/sheet-app.png" alt="Application sheet" width="260">
+<img src="https://raw.githubusercontent.com/noiwid/HAFamilySafety/main/examples/sheet-website.png" alt="Add a website sheet" width="260">
+<img src="https://raw.githubusercontent.com/noiwid/HAFamilySafety/main/examples/sheet-settings.png" alt="Settings sheet" width="260">
+</p>
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `device` | | The child's Family Safety device (required unless `child` is given) |
+| `title` | the child's name | Card title |
+| `bonus` | `true` | `false` hides the extra time bar (same key as the Family Link card). A card added from the picker gets `bonus: true` written in its config |
+| `show_tiles`, `show_request`, `show_apps`, `show_websites`, `show_week` | `true` | Set one to `false` to hide that section: the tiles, the pending request, the apps, the websites, the weekly limits (switches in the card editor) |
+| `language` | Home Assistant's | `en` or `fr` |
+| `entities` | found from `device` | Override one entity by role, e.g. `entities: {lock: switch.my_lock}`. Roles: `screen_time`, `applications`, `websites`, `web_filter`, `pending_requests`, `allowed_now`, `time_remaining`, `downtime`, `lock`, `windows_lock`, `xbox_lock`, `limits`, `xbox_limits`, `app_limits` |
+| `child` | | Instead of `device`, give every entity by role yourself (`screen_time` is required) |
+| `schedule` | found from `device` | The entity id prefix of the daily limit and time entities, e.g. `firstname_lastname_family_safety_firstname` |
+| `connection` | `sensor.microsoft_family_safety_connection` | The connection sensor shown in the settings sheet |
+
+The card follows the access rules of the integration: a user left out of [who can control the integration](#who-can-control-the-integration) sees the card but gets an error on Save.
+
+#### Screen time cards
+
+```yaml
+type: custom:parental-screen-time-card
+devices:
+  - <device id of the child's PC>
+  - <device id of the child's Xbox>
+history: true   # adds the daily history card below
+```
+
+These two cards are shared with [Google Family Link for Home Assistant](https://github.com/noiwid/HAFamilyLink): one card can add up a child's PC and Xbox from Family Safety and phone from Family Link. Each device brings its time, and for a PC or an Xbox the child's limit, time left and lock on that platform. A limit, time left or lock shared by several devices is counted once.
+
+- Choose the **PC or the Xbox**, not the child's *Firstname Lastname (Family Safety)* device: its time is the total of the PC and the Xbox, so the card refuses it rather than count the time twice.
+- A device can be given as `{device: <id>, name: Laptop}` to rename it, or `{entity: sensor.desktop_example_screen_time}` to name it by one of its entities.
+- `entities:` adds any other time sensor in minutes; `sources:` does the same with a name and a limit entity.
+- Other options: `title`, `language` (`en`, `fr`), `chart: false` (no hourly chart), `days` (history card, 14 by default).
+
+The charts read Home Assistant's long-term statistics of the time sensors: no helper, template sensor or chart card is needed.
+
+### Dashboard card (decluttering template)
+
+A per-child panel built from Marketplace cards is also available as a [decluttering-card](https://github.com/custom-cards/decluttering-card) template, so you drop one card per child and only change a few variables. It includes:
 
 - A header with the day's progress bar and allowed window, plus a clickable connection-health pill (opens the integration to re-authenticate)
 - Screen time used, blocked-app count, pending-request count
@@ -624,10 +907,7 @@ A clean per-child panel is available as a [decluttering-card](https://github.com
 - Lock, Windows-lock and screen-time-limits switches
 - Today's top apps, and the weekly limits grid (tap to edit the limit, hold to edit the window)
 
-Two files:
-
-- [`examples/family-safety-card.yaml`](examples/family-safety-card.yaml) — the `fs_child` template only.
-- [`examples/dashboard.yaml`](examples/dashboard.yaml) — a full example view instantiating it with placeholder entities.
+One file: [`examples/family-safety-card.yaml`](examples/family-safety-card.yaml), the `fs_child` template.
 
 **Required Marketplace dashboard cards:** `decluttering-card`, `button-card`, `vertical-stack-in-card`, `card-mod`, `mushroom`
 
@@ -712,6 +992,10 @@ Microsoft's mobile API sometimes answers `Family.UnableToFindTargetResource` / `
 - If the session is dead (redirect to a marketing page), the simplest fix since 2.0.8 is to reauthenticate the entry from Home Assistant: it switches the entry to the native sign-in (answer Yes to "Stay signed in?"). Re-authenticating via the noVNC interface still works if you want to stay on the add-on.
 - Add-on writes take ~20-30 s each because the browser must reach the family dashboard first.
 
+### Diagnostics
+
+**Settings > Devices & services > Microsoft Family Safety > ⋮ > Download diagnostics** gives the entry options, the connection state (as on the connection sensor) and the last polled data, each app list reduced to a count. Tokens, cookies, names, pictures, device names, e-mail addresses, the account balance, the website lists and the websites visited are removed, and account, device and Xbox user ids are replaced by `account_1`, `device_1`, `xbox_user_1` (the parent's ids by `parent`, `xbox_parent`). Attach it to an issue together with a debug log.
+
 ### Debug logging
 
 ```yaml
@@ -762,14 +1046,18 @@ Used for read operations and app management. Token-based, no browser session req
 | Method | Endpoint | Description | Used by |
 |--------|----------|-------------|---------|
 | GET | `/v1/WebRestrictions/{childId}` | Web filter settings & blocked sites | `sensor.web_filter` |
+| GET | `/v1/WebRestrictions/{childId}?exceptions=true` | Web filter settings with the blocked and allowed sites (without `exceptions=true` the list is empty) | `get_sites` |
+| PATCH | `/v1/WebRestrictions/{childId}` | Block/allow/remove a website (one operation per site), web filter on/off | website actions, `switch.web_filtering` |
 | GET | `/v1/ContentRestrictions/{childId}` | Age rating & ask-to-buy state | `sensor.web_filter` attributes |
 | GET | `/v1/activityreport/webactivity/{childId}` | Websites visited in Edge (`allowStatus=true`, 403 when there is no data) | `sensor.websites_visited` |
 | GET | `/v1/activityreport/searchactivity/{childId}` | Bing searches | `sensor.websites_visited` attributes |
-| GET | `/v1/DeviceLimits/{childId}/overrides` | Active device overrides | `switch.lock` |
+| GET | `/v4/devicelimits/{childId}/overrides` (`Plat-Info: ALL`) | Active device overrides; the platform name to send is its `appliesTo` (Windows can be listed as `Desktop`) | `switch.lock`, `lock_platform` / `unlock_platform` read-back |
+| POST | `/v4/devicelimits/{childId}/overrides` (`Plat-Info: ALL`) | Lock (`BlockUntil`), unlock (`Cancel`) or give extra time (`AllowUntil`) on Windows/Mobile; body `{target, overrideType, validUntil, culture}` | `lock_platform`, `unlock_platform`, `add_time_bonus` |
 | PATCH | `/v4/devicelimits/schedules/{childId}` | ~~Set screen time schedule~~ | **Broken** (400 error) |
-| POST | `/v1/devicelimits/{childId}/overrides` | ~~Lock device~~ | **Broken** (Microsoft removed) |
 
-> The mobile API's schedule and device override endpoints no longer work reliably. All screen time writes now go through the web API.
+> The POST answers with the whole overrides document as it stands after the write, and `lock_platform` / `unlock_platform` are judged by that answer: a GET made right after a write can still list the previous state for a while. Microsoft sometimes answers HTTP 500 to a lock or unlock it applied anyway, and has failed a cancel without applying it; after an error, a timeout or an answer without the document, the overrides are read up to three times over a few seconds, and the action succeeds only when a read shows the platform locked (lock) or not locked (unlock); when no read succeeds it fails. A poll answer without the platform list keeps the last known locks; before any list has been read for a child (or while Microsoft cannot resolve that child's overrides), the Windows and Mobile lock switches read `unknown` and Windows Allowed Now does not report `on`, rather than showing the platform as unlocked. For two minutes after a write, its answer is shown for that platform instead of what the poll reads.
+
+> The mobile API's schedule endpoint no longer works reliably; screen time schedule writes go through the web API.
 
 ### Web API — `account.microsoft.com/family/api/`
 
@@ -922,6 +1210,7 @@ When reporting an issue, please include: HA version, integration version, whethe
 
 [releases-shield]: https://img.shields.io/github/release/noiwid/HAFamilySafety.svg?style=for-the-badge
 [releases]: https://github.com/noiwid/HAFamilySafety/releases
+[downloads-shield]: https://img.shields.io/github/downloads/noiwid/HAFamilySafety/total.svg?style=for-the-badge
 [license-shield]: https://img.shields.io/github/license/noiwid/HAFamilySafety.svg?style=for-the-badge
 [license]: LICENSE
 [marketplace-shield]: https://img.shields.io/badge/Marketplace-Default-41BDF5.svg?style=for-the-badge

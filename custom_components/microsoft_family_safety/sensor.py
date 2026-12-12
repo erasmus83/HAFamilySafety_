@@ -1,7 +1,6 @@
 """Sensor platform for Microsoft Family Safety."""
 from __future__ import annotations
 
-from datetime import datetime
 import logging
 from typing import Any
 
@@ -17,6 +16,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_ACCOUNT_BALANCE,
@@ -33,9 +33,11 @@ from .const import (
     ATTR_SURNAME,
     ATTR_TODAY_TIME_USED,
     ATTR_USER_ID,
+    DAY_KEYS,
     DOMAIN,
 )
 from .coordinator import FamilySafetyDataUpdateCoordinator
+from .entity_base import MinuteUpdateMixin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -106,6 +108,8 @@ async def async_setup_entry(
     async_add_entities([FamilySafetyConnectionSensor(coordinator, entry)])
 
     known_accounts: set[str] = set()
+    known_xbox_accounts: set[str] = set()
+    known_windows_accounts: set[str] = set()
     known_devices: set[str] = set()
 
     def _add_new_entities() -> None:
@@ -118,6 +122,29 @@ async def async_setup_entry(
                 known_accounts.add(account_id)
                 entities.extend(
                     _create_account_sensors(coordinator, entry, account_id, account_data)
+                )
+            # Xbox play time and time left, for children Microsoft has Xbox
+            # data for (the Xbox features on, the schedule or play time read).
+            if (
+                coordinator.xbox_features
+                and account_id not in known_xbox_accounts
+                and (
+                    (account_data or {}).get("xbox_today_usage") is not None
+                    or _xbox_schedule(account_data) is not None
+                )
+            ):
+                known_xbox_accounts.add(account_id)
+                entities.extend([
+                    FamilySafetyXboxScreenTimeSensor(coordinator, entry, account_id),
+                    FamilySafetyXboxTimeRemainingSensor(coordinator, entry, account_id),
+                ])
+            # Windows time left, once the Windows schedule has been read.
+            if account_id not in known_windows_accounts and isinstance(
+                (account_data or {}).get("screentime_policy"), dict
+            ):
+                known_windows_accounts.add(account_id)
+                entities.append(
+                    FamilySafetyTimeRemainingSensor(coordinator, entry, account_id)
                 )
 
         for device_id in data.get("devices", {}):
@@ -209,23 +236,26 @@ class FamilySafetyDeviceSensor(CoordinatorEntity, SensorEntity):
                 manufacturer="Microsoft",
             )
         account_id = device_data.get("account_id")
-        info = DeviceInfo(
-            identifiers={(DOMAIN, self._device_id)},
-            name=device_data.get(ATTR_DEVICE_NAME, "Unknown Device"),
-            manufacturer=device_data.get("device_make", "Unknown"),
-            model=device_data.get("device_model"),
-        )
+        link = {}
         if account_id:
             # `via_device` is deprecated (removed in HA 2027.8): the link now
             # needs the registry id of the child's device. The account sensors
             # fill in its name and model; creating it bare here only
             # guarantees it exists whatever the order entities are added in.
+            # Passed to the constructor: since 2026.12 DeviceInfo is a
+            # dataclass and setting it as a key stops working in 2027.12.
             parent = dr.async_get(self.hass).async_get_or_create(
                 config_entry_id=self.coordinator.entry.entry_id,
                 identifiers={(DOMAIN, account_id)},
             )
-            info["via_device_id"] = parent.id
-        return info
+            link["via_device_id"] = parent.id
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._device_id)},
+            name=device_data.get(ATTR_DEVICE_NAME, "Unknown Device"),
+            manufacturer=device_data.get("device_make", "Unknown"),
+            model=device_data.get("device_model"),
+            **link,
+        )
 
 
 class FamilySafetyScreenTimeSensor(FamilySafetyAccountSensor):
@@ -267,8 +297,7 @@ class FamilySafetyScreenTimeSensor(FamilySafetyAccountSensor):
         return {
             ATTR_USER_ID: account_data.get(ATTR_USER_ID),
             ATTR_AVERAGE_SCREENTIME: account_data.get("average_screentime_usage", 0),
-            "state_class": "total",
-            "date": account_data.get("screen_time_date") or datetime.now().date().isoformat(),
+            "date": account_data.get("screen_time_date") or dt_util.now().date().isoformat(),
             "raw_microsoft_minutes": account_data.get("raw_today_screentime_usage"),
             "raw_microsoft_ms": account_data.get("raw_today_screentime_ms"),
             "last_api_poll": account_data.get("screen_time_polled_at"),
@@ -279,6 +308,128 @@ class FamilySafetyScreenTimeSensor(FamilySafetyAccountSensor):
             ),
             **_format_duration_attributes(total_seconds),
         }
+
+
+def _xbox_schedule(account_data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The child's Xbox schedule as the coordinator keeps it, if read."""
+    policy = (account_data or {}).get("xbox_screentime_policy")
+    return policy if isinstance(policy, dict) else None
+
+
+class FamilySafetyXboxScreenTimeSensor(FamilySafetyAccountSensor):
+    """Xbox play today, from the Xbox activity report.
+
+    The account Screen Time sensor covers every platform; this one is the
+    Xbox alone. Unknown until the report has been read today.
+    """
+
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_icon = "mdi:microsoft-xbox"
+
+    def __init__(
+        self,
+        coordinator: FamilySafetyDataUpdateCoordinator,
+        entry: ConfigEntry,
+        account_id: str,
+    ) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, entry, account_id)
+        self._attr_unique_id = f"{entry.entry_id}_{account_id}_xbox_screentime"
+        self._attr_name = f"{self._get_account_name()} Xbox Screen Time"
+
+    @property
+    def native_value(self) -> int | None:
+        """Return today's Xbox play in minutes."""
+        value = (self._get_account_data() or {}).get("xbox_today_usage")
+        return value if isinstance(value, int) else None
+
+
+class FamilySafetyTimeRemainingSensor(MinuteUpdateMixin, FamilySafetyAccountSensor):
+    """Minutes the child may still use Windows today.
+
+    The same rules as the "Allowed Now" binary sensor (see
+    screen_time.platform_allowance): 0 while locked, outside today's allowed
+    hours or once the allowance is used; otherwise the smaller of the
+    allowance left and the time to the end of the current allowed window.
+    With limits turned off it counts down to midnight. Unknown while the
+    schedule or today's usage is unknown.
+    """
+
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+    _attr_icon = "mdi:timer-sand"
+    _platform = "Windows"
+    _unrecorded_attributes = frozenset({"used_minutes", "allowed_ranges"})
+
+    def __init__(
+        self,
+        coordinator: FamilySafetyDataUpdateCoordinator,
+        entry: ConfigEntry,
+        account_id: str,
+    ) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, entry, account_id)
+        self._attr_unique_id = (
+            f"{entry.entry_id}_{account_id}_{self._platform.lower()}_time_remaining"
+        )
+        self._attr_name = f"{self._get_account_name()} {self._platform} Time Remaining"
+
+    def _status(self) -> dict[str, Any]:
+        return self.coordinator.platform_status(self._account_id, self._platform)
+
+    def _schedule(self) -> dict[str, Any] | None:
+        policy = (self._get_account_data() or {}).get("screentime_policy")
+        return policy if isinstance(policy, dict) else None
+
+    @property
+    def native_value(self) -> int | None:
+        """Return the minutes left today."""
+        return self._status()["remaining_minutes"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return why, today's allowance and allowed ranges."""
+        status = self._status()
+        attrs: dict[str, Any] = {
+            ATTR_USER_ID: self._account_id,
+            "allowed_now": status["allowed"],
+            "reason": status["reason"],
+            "allowance_minutes": status["allowance_minutes"],
+            "used_minutes": status["used_minutes"],
+        }
+        override = status.get("override") or {}
+        if status["reason"] == "extra_time" and override.get("valid_until"):
+            attrs["extra_time_until"] = override["valid_until"]
+        policy = self._schedule()
+        if policy is not None:
+            attrs["limits_enabled"] = policy.get("isEnabled", policy.get("IsEnabled")) is not False
+            daily = policy.get("dailyRestrictions") or policy.get("DailyRestrictions") or {}
+            day_key = DAY_KEYS[(dt_util.now().weekday() + 1) % 7]
+            day = daily.get(day_key) or daily.get(day_key.capitalize())
+            if isinstance(day, dict):
+                # Begin/end pairs only, not a 48-slot timeline.
+                attrs["allowed_ranges"] = next(
+                    (
+                        ranges
+                        for key in ("allottedIntervals", "allowedIntervals", "AllowedIntervals")
+                        if isinstance(ranges := day.get(key), list)
+                        and ranges
+                        and all(isinstance(r, dict) for r in ranges)
+                    ),
+                    [],
+                )
+        return attrs
+
+
+class FamilySafetyXboxTimeRemainingSensor(FamilySafetyTimeRemainingSensor):
+    """Xbox time left today (Xbox schedule, Xbox play time, Xbox lock or extra time)."""
+
+    _platform = "Xbox"
+
+    def _schedule(self) -> dict[str, Any] | None:
+        return _xbox_schedule(self._get_account_data())
 
 
 class FamilySafetyAccountInfoSensor(FamilySafetyAccountSensor):
@@ -336,6 +487,9 @@ class FamilySafetyApplicationCountSensor(FamilySafetyAccountSensor):
 
     _attr_icon = "mdi:apps"
     _attr_state_class = SensorStateClass.MEASUREMENT
+    # The per-app list (usage changes every poll, plus the limits) would be
+    # written to the recorder on every update; the state keeps the count.
+    _unrecorded_attributes = frozenset({"applications", "paused_apps"})
 
     def __init__(
         self,
@@ -363,10 +517,19 @@ class FamilySafetyApplicationCountSensor(FamilySafetyAccountSensor):
 
         applications = account_data.get("applications", [])
         blocked_apps = [app for app in applications if app.get("blocked")]
+        names = {app.get("app_id"): app.get("app_name") for app in applications}
 
         return {
             "blocked_count": len(blocked_apps),
             "applications": applications,
+            # Apps pause_app paused: "ours" while still blocked, "parent"
+            # once someone unblocked them in the meantime.
+            "paused_apps": [
+                {"app_id": app_id, "app_name": names.get(app_id) or app_id, "paused": who}
+                for app_id, who in sorted(
+                    self.coordinator.paused_apps(self._account_id).items()
+                )
+            ],
         }
 
 
@@ -440,8 +603,7 @@ class FamilySafetyDeviceScreenTimeSensor(FamilySafetyDeviceSensor):
         return {
             ATTR_DEVICE_ID: device_data.get(ATTR_DEVICE_ID),
             ATTR_DEVICE_NAME: device_data.get(ATTR_DEVICE_NAME),
-            "state_class": "total",
-            "date": datetime.now().date().isoformat(),
+            "date": dt_util.now().date().isoformat(),
             **_format_duration_attributes(total_seconds),
         }
 
@@ -491,6 +653,7 @@ class FamilySafetyPendingRequestsSensor(FamilySafetyAccountSensor):
 
     _attr_icon = "mdi:message-alert"
     _attr_state_class = SensorStateClass.MEASUREMENT
+    _unrecorded_attributes = frozenset({"requests"})
 
     def __init__(
         self,
@@ -533,6 +696,11 @@ class FamilySafetyWebFilterSensor(FamilySafetyAccountSensor):
     """Sensor for web filtering status."""
 
     _attr_icon = "mdi:web"
+    # Site lists grow with every allowed or blocked site: kept out of history.
+    _unrecorded_attributes = frozenset({
+        "exceptions", "Exceptions", "blockedSites", "allowedSites", "BlockedSites",
+        "AllowedSites", "categories", "Categories", "content_settings",
+    })
 
     def __init__(
         self,
@@ -618,8 +786,8 @@ class FamilySafetyWebActivitySensor(FamilySafetyAccountSensor):
     _attr_icon = "mdi:web-clock"
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = "visits"
-    # Up to 50 sites and 50 searches: keep them out of the recorder database.
-    _unrecorded_attributes = frozenset({"sites", "searches"})
+    # Up to 50 sites, searches and blocked URLs: keep them out of the recorder.
+    _unrecorded_attributes = frozenset({"sites", "searches", "blocked_sites"})
 
     def __init__(
         self,
@@ -655,6 +823,9 @@ class FamilySafetyScreenTimePolicySensor(FamilySafetyAccountSensor):
     """Sensor for screen time policy details."""
 
     _attr_icon = "mdi:clock-check"
+    _unrecorded_attributes = frozenset(
+        f"{prefix}{day}_allowed_intervals" for prefix in ("", "xbox_") for day in DAY_KEYS
+    )
 
     def __init__(
         self,
@@ -718,6 +889,20 @@ class FamilySafetyScreenTimePolicySensor(FamilySafetyAccountSensor):
                         )
                         if isinstance(intervals, list):
                             attrs[f"{day_name.lower()}_allowed_intervals"] = intervals
+        # The Xbox allowed hours, e.g. [{"begin": "07:00", "end": "22:00"}]. Only
+        # those read from the Xbox Family Settings service, which the console
+        # enforces.
+        xbox = account_data.get("xbox_screentime_policy")
+        xbox_daily = (
+            xbox.get("dailyRestrictions")
+            if isinstance(xbox, dict) and xbox.get("source") == "xapprove"
+            else None
+        )
+        if isinstance(xbox_daily, dict):
+            for day_name, day_data in xbox_daily.items():
+                intervals = day_data.get("allowedIntervals") if isinstance(day_data, dict) else None
+                if isinstance(intervals, list):
+                    attrs[f"xbox_{day_name.lower()}_allowed_intervals"] = intervals
         return attrs
 
 

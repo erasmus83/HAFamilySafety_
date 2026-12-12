@@ -1,6 +1,7 @@
 """Config flow for Microsoft Family Safety integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from ipaddress import ip_address
 from typing import Any
@@ -12,7 +13,7 @@ from yarl import URL
 from homeassistant import config_entries
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE
 import homeassistant.helpers.config_validation as cv
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.network import NoURLAvailableError, get_url
@@ -26,6 +27,7 @@ from homeassistant.helpers.selector import (
 from ._httpx_web_adapter import apply_httpx_web_transport_patch
 from ._httpx_web_tuning import apply_httpx_web_tuning_patch
 from .const import (
+    AUTH_PROXY_LIFETIME_SECONDS,
     CONF_ALLOWED_USERS,
     CONF_XBOX_FEATURES,
     CONF_XBOX_LINK,
@@ -144,6 +146,58 @@ def _wants_xbox(platforms: Any) -> bool:
     return any(str(p).lower() == "xbox" for p in (platforms or []))
 
 
+def _is_local_http_url(url: URL) -> bool:
+    """Return True only for HTTP URLs that are clearly local/private."""
+    if url.scheme != "http" or not url.host:
+        return False
+    host = url.host.lower().rstrip(".")
+    if host in {"localhost", "homeassistant", "homeassistant.local"} or host.endswith(".local"):
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def _browser_hass_url(hass: HomeAssistant, allow_insecure_http: bool) -> str:
+    """Return a browser-reachable HA URL for a temporary sign-in proxy.
+
+    Used by the main sign-in and by the Xbox link. HTTPS is always preferred.
+    Plain HTTP is permitted only when the user explicitly opted in and the URL
+    is clearly local/private. Raises ``NativeAuthLocalHttpRequired`` when the
+    opt-in is on but no URL is local, ``NativeAuthHttpsRequired`` otherwise.
+    """
+    candidates: list[str] = []
+    for kwargs in ({"prefer_external": True}, {"allow_external": False}):
+        try:
+            candidate = get_url(hass, **kwargs)
+        except NoURLAvailableError:
+            continue
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    for candidate in candidates:
+        if URL(candidate).scheme == "https":
+            return candidate
+
+    if allow_insecure_http:
+        for candidate in reversed(candidates):
+            url = URL(candidate)
+            if _is_local_http_url(url):
+                _LOGGER.warning(
+                    "Microsoft Family Safety authentication is using an "
+                    "UNENCRYPTED local Home Assistant HTTP proxy at %s. "
+                    "Microsoft credentials and session data are not protected "
+                    "against interception on the local network.",
+                    url.host,
+                )
+                return candidate
+        raise NativeAuthLocalHttpRequired
+
+    raise NativeAuthHttpsRequired
+
+
 class FamilySafetyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Microsoft Family Safety."""
 
@@ -198,57 +252,9 @@ class FamilySafetyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             f"No existing config entry is associated with {self.source!r} flow"
         )
 
-    @staticmethod
-    def _is_local_http_url(url: URL) -> bool:
-        """Return True only for HTTP URLs that are clearly local/private."""
-        if url.scheme != "http" or not url.host:
-            return False
-        host = url.host.lower().rstrip(".")
-        if host in {"localhost", "homeassistant", "homeassistant.local"} or host.endswith(".local"):
-            return True
-        try:
-            address = ip_address(host)
-        except ValueError:
-            return False
-        return address.is_private or address.is_loopback or address.is_link_local
-
     def _browser_hass_url(self) -> str:
-        """Return a browser-reachable HA URL for the temporary auth proxy.
-
-        HTTPS is always preferred. Plain HTTP is permitted only when the user
-        explicitly opted in and the URL is clearly local/private.
-        """
-        candidates: list[str] = []
-        for kwargs in (
-            {"prefer_external": True},
-            {"allow_external": False},
-        ):
-            try:
-                candidate = get_url(self.hass, **kwargs)
-            except NoURLAvailableError:
-                continue
-            if candidate not in candidates:
-                candidates.append(candidate)
-
-        for candidate in candidates:
-            if URL(candidate).scheme == "https":
-                return candidate
-
-        if self._allow_insecure_http_auth:
-            for candidate in reversed(candidates):
-                url = URL(candidate)
-                if self._is_local_http_url(url):
-                    _LOGGER.warning(
-                        "Microsoft Family Safety authentication is using an "
-                        "UNENCRYPTED local Home Assistant HTTP proxy at %s. "
-                        "Microsoft credentials and session data are not protected "
-                        "against interception on the local network.",
-                        url.host,
-                    )
-                    return candidate
-            raise NativeAuthLocalHttpRequired
-
-        raise NativeAuthHttpsRequired
+        """Return a browser-reachable HA URL for the temporary auth proxy."""
+        return _browser_hass_url(self.hass, self._allow_insecure_http_auth)
 
     async def _detect_legacy_auth(self) -> None:
         """Detect an optional legacy Playwright auth source without blocking setup."""
@@ -1348,18 +1354,13 @@ class FamilySafetyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 try:
                     info = await validate_redirect_url(self.hass, redirect_url)
-                    refresh_token = info["refresh_token"]
-                    await self.async_set_unique_id(refresh_token[:20])
-                    self._abort_if_unique_id_configured()
-                    data: dict[str, Any] = {CONF_REFRESH_TOKEN: refresh_token}
-                    return self.async_create_entry(
-                        title=info["title"], data=data, options=self._pending_options or {}
-                    )
                 except InvalidAuth:
                     errors["base"] = ERROR_AUTH_FAILED
                 except Exception:
                     _LOGGER.exception("Unexpected exception during manual authentication")
                     errors["base"] = "unknown"
+                else:
+                    return await self._async_finish_manual_auth(info)
 
         return self.async_show_form(
             step_id="auth",
@@ -1370,6 +1371,33 @@ class FamilySafetyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
             description_placeholders={"auth_url": _build_auth_url()},
             errors=errors,
+        )
+
+    async def _async_finish_manual_auth(self, info: dict[str, Any]) -> FlowResult:
+        """The manual step's result, keyed on the Microsoft user id like the other paths.
+
+        A reauth or reconfigure updates its entry (same account only); a new
+        entry gets the user id as unique id, so the same account is not added twice.
+        """
+        refresh_token = info["refresh_token"]
+        user_id = str(info.get("user_id") or "")
+        if self._is_existing_entry_auth_flow():
+            entry = self._get_existing_entry()
+            old_user_id = str(entry.data.get(CONF_AUTH_USER_ID, ""))
+            if old_user_id and user_id and old_user_id != user_id:
+                return self.async_abort(reason="wrong_account")
+            self._prepare_existing_entry_update(entry, refresh_token, user_id)
+            assert self._pending_data is not None
+            # The manual step only gives the mobile token: no web session.
+            self._pending_data[CONF_WEB_COOKIES] = None
+            return await self.async_step_reauth_success(user_input={})
+        await self.async_set_unique_id(user_id or refresh_token[:20])
+        self._abort_if_unique_id_configured()
+        data: dict[str, Any] = {CONF_REFRESH_TOKEN: refresh_token}
+        if user_id:
+            data[CONF_AUTH_USER_ID] = user_id
+        return self.async_create_entry(
+            title=info["title"], data=data, options=self._pending_options or {}
         )
 
     async def async_step_reconfigure(
@@ -1446,7 +1474,30 @@ class FamilySafetyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except NativeAuthLocalHttpRequired:
             return self.async_abort(reason="native_http_not_local")
         except NativeAuthHttpsRequired:
+            # Without Xbox the mobile token is all an entry needs: the manual
+            # redirect step renews it on an HTTP-only instance, as at creation.
+            if self._mobile_only():
+                return await self.async_step_auth()
             return self.async_abort(reason="native_https_required")
+
+
+#: How long the Xbox link waits for the browser sign-in before offering the
+#: manual paste step instead: as long as the proxy stays open, so a parent
+#: still busy with a second factor is not switched to the paste step while
+#: the sign-in is open.
+XBOX_LINK_PROXY_TIMEOUT = AUTH_PROXY_LIFETIME_SECONDS
+
+
+def _options_browser_hass_url(hass: HomeAssistant, allow_insecure_http: bool) -> str | None:
+    """The Home Assistant URL for the Xbox link proxy, or None.
+
+    Same rule as the main sign-in (``_browser_hass_url``). None sends the
+    caller to the manual paste step.
+    """
+    try:
+        return _browser_hass_url(hass, allow_insecure_http)
+    except (NativeAuthHttpsRequired, NativeAuthLocalHttpRequired):
+        return None
 
 
 class FamilySafetyOptionsFlow(config_entries.OptionsFlow):
@@ -1458,6 +1509,9 @@ class FamilySafetyOptionsFlow(config_entries.OptionsFlow):
         self._pending_options: dict[str, Any] = {}
         self._xbox_link_url: str | None = None
         self._xbox_verifier: str | None = None
+        self._xbox_proxy: Any = None
+        self._xbox_link_task: asyncio.Task[None] | None = None
+        self._xbox_progress_url: str | None = None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -1523,6 +1577,126 @@ class FamilySafetyOptionsFlow(config_entries.OptionsFlow):
     async def async_step_xbox_link(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        """Link the Xbox Family Settings sign-in through the native OAuth proxy.
+
+        The user signs in once in the browser, through the same temporary proxy
+        as the main sign-in, which captures the oauth20_desktop.srf code itself:
+        there is no address to copy. The browser callback only shows a close
+        page for an options flow; this step's own progress task notices the
+        captured code. Without a usable Home Assistant URL, or when the sign-in
+        does not complete, the manual paste step takes over.
+        """
+        if self._xbox_link_task is None:
+            from .auth.native_proxy import (
+                AUTH_CALLBACK_PATH,
+                MicrosoftFamilyAuthProxy,
+                register_native_proxy,
+            )
+            from .xbox_family_api import build_authorize_url
+
+            hass_url = _options_browser_hass_url(
+                self.hass,
+                bool(self._pending_options.get(CONF_ALLOW_INSECURE_HTTP_AUTH)),
+            )
+            if hass_url is None:
+                _LOGGER.info(
+                    "No HTTPS Home Assistant URL for the Xbox link proxy; "
+                    "using the manual paste step"
+                )
+                return await self.async_step_xbox_link_manual()
+            auth_url, self._xbox_verifier = build_authorize_url()
+            callback_url = str(
+                URL(hass_url)
+                .with_path(AUTH_CALLBACK_PATH)
+                .with_query({"flow_id": self.flow_id})
+            )
+            self._xbox_proxy = MicrosoftFamilyAuthProxy(
+                self.hass,
+                callback_url=callback_url,
+                start_url=auth_url,
+                completion_mode="oauth",
+            )
+            register_native_proxy(self.hass, self._xbox_proxy)
+            self._xbox_progress_url = str(
+                URL(hass_url).with_path(self._xbox_proxy.access_path)
+            )
+            self._xbox_link_task = self.hass.async_create_task(
+                self._async_wait_xbox_redirect()
+            )
+        if not self._xbox_link_task.done():
+            # Also when the frontend asks again while the sign-in is still
+            # open (the app coming back from the browser): keep waiting.
+            return self.async_show_progress(
+                step_id="xbox_link",
+                progress_action="xbox_link",
+                description_placeholders={"url": self._xbox_progress_url or ""},
+                progress_task=self._xbox_link_task,
+            )
+        return self.async_show_progress_done(next_step_id="finish_xbox_proxy")
+
+    async def _async_wait_xbox_redirect(self) -> None:
+        """Wait until the proxy saw Microsoft's redirect (a code or an error)."""
+        proxy = self._xbox_proxy
+        deadline = self.hass.loop.time() + XBOX_LINK_PROXY_TIMEOUT
+        while proxy is not None and proxy.oauth_redirect_url is None:
+            if self.hass.loop.time() > deadline:
+                _LOGGER.info("Xbox link proxy timed out waiting for the sign-in")
+                return
+            await asyncio.sleep(1)
+
+    async def async_step_finish_xbox_proxy(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Link from the code the proxy captured, or fall back to the paste step."""
+        from .xbox_family_api import XboxFamilyAPI, XboxFamilyError
+
+        proxy = self._xbox_proxy
+        redirect_url = proxy.oauth_redirect_url if proxy and proxy.complete else None
+        await self._async_close_xbox_proxy()
+        self._xbox_link_task = None
+        if not (redirect_url and self._xbox_verifier):
+            _LOGGER.info(
+                "The Xbox link proxy saw no sign-in code (%s); using the manual paste step",
+                "error redirect" if redirect_url or (proxy and proxy.oauth_redirect_url)
+                else "no redirect",
+            )
+            return await self.async_step_xbox_link_manual()
+        # As in the manual step: through the running coordinator's instance, so
+        # the new token is used at once.
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+        api = getattr(coordinator, "xbox_family", None) or XboxFamilyAPI(
+            self.hass, self._config_entry.entry_id
+        )
+        try:
+            await api.async_link_from_redirect(redirect_url, self._xbox_verifier, "proxy")
+        except XboxFamilyError as err:
+            _LOGGER.warning("Xbox Family Settings link via the proxy failed: %s", err)
+            return await self.async_step_xbox_link_manual()
+        if coordinator is not None:
+            coordinator.async_xbox_linked()
+        return self.async_create_entry(title="", data=self._pending_options)
+
+    async def _async_close_xbox_proxy(self) -> None:
+        """Close the Xbox link proxy, if one is open."""
+        from .auth.native_proxy import unregister_native_proxy
+
+        proxy, self._xbox_proxy = self._xbox_proxy, None
+        if proxy is None:
+            return
+        try:
+            await unregister_native_proxy(self.hass, proxy)
+        except Exception as err:  # noqa: BLE001 - cleanup only
+            _LOGGER.debug("Could not close the Xbox link proxy cleanly: %s", err)
+
+    @callback
+    def async_remove(self) -> None:
+        """Close the proxy when the dialog is closed during the sign-in."""
+        if self._xbox_proxy is not None:
+            self.hass.async_create_task(self._async_close_xbox_proxy())
+
+    async def async_step_xbox_link_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
         """Link the Xbox Family Settings sign-in by pasting the redirect.
 
         Same manual step as the integration's old "paste the redirect URL":
@@ -1556,7 +1730,7 @@ class FamilySafetyOptionsFlow(config_entries.OptionsFlow):
         if self._xbox_link_url is None:
             self._xbox_link_url, self._xbox_verifier = build_authorize_url()
         return self.async_show_form(
-            step_id="xbox_link",
+            step_id="xbox_link_manual",
             data_schema=vol.Schema({vol.Required("redirect_url"): str}),
             description_placeholders={
                 "url": self._xbox_link_url,

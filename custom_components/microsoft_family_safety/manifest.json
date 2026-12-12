@@ -1,6 +1,11 @@
 {
   "domain": "microsoft_family_safety",
   "name": "Microsoft Family Safety",
+  "after_dependencies": [
+    "frontend",
+    "hassio",
+    "websocket_api"
+  ],
   "codeowners": [
     "@noiwid"
   ],
@@ -15,5 +20,5 @@
   "requirements": [
     "pyfamilysafety==1.1.2"
   ],
-  "version": "2.1.0.1"
+  "version": "2.3.3.1"
 }

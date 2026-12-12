@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
@@ -17,32 +16,10 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import ATTR_FIRST_NAME, ATTR_SURNAME, DAYS, DOMAIN
 from .coordinator import FamilySafetyDataUpdateCoordinator
 from .permissions import async_check_entity_action
+from .screen_time import parse_allowance_minutes as _parse_allowance_to_minutes
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _parse_allowance_to_minutes(allowance: str | int | float | None) -> int:
-    """Parse Microsoft allowance values to total minutes."""
-    if allowance is None:
-        return 0
-    if isinstance(allowance, (int, float)):
-        return int(allowance)
-    try:
-        text = str(allowance).strip()
-        if text.upper().startswith("PT"):
-            match = re.fullmatch(
-                r"PT(?:(\d+)H)?(?:(\d+)M)?(?:\d+(?:\.\d+)?S)?",
-                text.upper(),
-            )
-            if not match:
-                return 0
-            return int(match.group(1) or 0) * 60 + int(match.group(2) or 0)
-        parts = text.split(":")
-        hours = int(parts[0])
-        minutes = int(parts[1]) if len(parts) > 1 else 0
-        return hours * 60 + minutes
-    except (TypeError, ValueError, IndexError):
-        return 0
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -206,8 +183,9 @@ class FamilySafetyXboxDailyLimitNumber(FamilySafetyDailyLimitNumber):
 
     On accounts where the Xbox has its own schedule ("PerDeviceType"), the
     console enforces that schedule and the Windows limits above do not reach
-    it. Read and written through the mobile API. Idea and entity design from
-    PR #61 by JohnMcLear.
+    it. Written through the Xbox Family Settings service (xapprove) only:
+    without it the write is refused, as the console ignores the Xbox schedule
+    of the mobile API. Idea and entity design from PR #61 by JohnMcLear.
     """
 
     _attr_icon = "mdi:microsoft-xbox"
@@ -240,7 +218,19 @@ class FamilySafetyXboxDailyLimitNumber(FamilySafetyDailyLimitNumber):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         policy = (self._get_account_data() or {}).get("xbox_screentime_policy")
-        return {"xbox_schedule_enabled": bool(isinstance(policy, dict) and policy.get("isEnabled"))}
+        attrs: dict[str, Any] = {
+            "xbox_schedule_enabled": bool(isinstance(policy, dict) and policy.get("isEnabled"))
+        }
+        # The day's allowed hours, when read from the Xbox Family Settings service.
+        day_data = (
+            (policy.get("dailyRestrictions") or {}).get(self._day_key)
+            if isinstance(policy, dict) and policy.get("source") == "xapprove"
+            else None
+        )
+        intervals = day_data.get("allowedIntervals") if isinstance(day_data, dict) else None
+        if isinstance(intervals, list):
+            attrs["allowed_intervals"] = intervals
+        return attrs
 
     async def async_set_native_value(self, value: float) -> None:
         await async_check_entity_action(self)
